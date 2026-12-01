@@ -38,6 +38,13 @@ for i in range(6):
 frames[0].save("dispose_background.webp", save_all=True, append_images=frames[1:], duration=100, loop=0)
 ```
 
+reset_animation.webp: three solid 2x2 frames on a 6x2 canvas, all disposed to none and not
+blended, so all three remain visible on the final canvas. Made from three 2x2 PNGs encoded
+with `cwebp -lossless -exact`:
+```
+webpmux -frame red.webp +100+0+0+0-b -frame green.webp +100+2+0+0-b -frame blue.webp +100+4+0+0-b -loop 0 -bgcolor 0,0,0,0 -o reset_animation.webp
+```
+
 ## images/regression
 
 color_index.webp: Manually constructed to reproduce decoding error.
