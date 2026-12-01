@@ -65,6 +65,12 @@ pub(crate) fn apply_predictor_transform(
                 11 => apply_predictor_transform_11(image_data, start_index..end_index, width),
                 12 => apply_predictor_transform_12(image_data, start_index..end_index, width),
                 13 => apply_predictor_transform_13(image_data, start_index..end_index, width),
+                // Predictor modes 14 and 15 are not defined by RFC 9649 §4.1 (only 0..=13
+                // are). libwebp treats these two values as mode 0: they are the "padding"
+                // entries of `VP8LPredictorsAdd[16]` in `src/dsp/lossless.c`, which add ARGB
+                // black (0xff000000). Mirror that behaviour so the same file decodes to the
+                // same pixels as libwebp instead of being left unpredicted. See issue #209.
+                14 | 15 => apply_predictor_transform_0(image_data, start_index..end_index, width),
                 _ => {}
             }
         }
@@ -606,6 +612,51 @@ fn clamp_add_subtract_half(a: i16, b: i16) -> u8 {
 /// Does color transform on 2 numbers
 fn color_transform_delta(t: i8, c: i8) -> u32 {
     (i32::from(t) * i32::from(c)) as u32 >> 5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_predictor_transform;
+
+    /// Regression test for issue #209: predictor modes 14 and 15 are not defined by
+    /// RFC 9649 §4.1 (only 0..=13 are). libwebp treats them as mode 0 (the "padding"
+    /// entries of `VP8LPredictorsAdd[16]` that add ARGB black). They must behave like
+    /// mode 0 rather than being silently left unpredicted.
+    #[test]
+    fn predictor_modes_14_and_15_match_mode_0() {
+        // 2x2 image, size_bits = 0 -> block grid is 2x2 = 4 blocks, each one pixel.
+        // The top/left border pixels are handled specially before the per-block loop,
+        // so the interior pixel at (1, 1) is the one whose predictor byte we control.
+        let width = 2u16;
+        let height = 2u16;
+        let size_bits = 0u8;
+        let block_count = (width as usize) * (height as usize);
+
+        // predictor_data has one ARGB entry per block; the green channel (index 1)
+        // is the predictor mode. Fill every block with the same mode so the interior
+        // pixel deterministically uses it.
+        let make = |mode: u8| {
+            let mut data = vec![0u8; (width as usize) * (height as usize) * 4];
+            // Seed distinct values so wrapping adds are observable.
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(7).wrapping_add(1);
+            }
+            let mut predictor_data = vec![0u8; block_count * 4];
+            for block in 0..block_count {
+                predictor_data[block * 4 + 1] = mode;
+            }
+            apply_predictor_transform(&mut data, width, height, size_bits, &predictor_data)
+                .unwrap();
+            data
+        };
+
+        let mode0 = make(0);
+        let mode14 = make(14);
+        let mode15 = make(15);
+
+        assert_eq!(mode14, mode0, "mode 14 must match mode 0 (libwebp padding)");
+        assert_eq!(mode15, mode0, "mode 15 must match mode 0 (libwebp padding)");
+    }
 }
 
 #[cfg(all(test, feature = "_benchmarks"))]
