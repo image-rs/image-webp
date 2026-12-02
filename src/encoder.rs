@@ -136,8 +136,6 @@ pub struct WebPEncoder<W> {
 
 impl<W: Write> WebPEncoder<W> {
     /// Create a new encoder that writes its output to `w`.
-    ///
-    /// Only supports "VP8L" lossless encoding.
     pub fn new(w: W) -> Self {
         Self {
             writer: w,
