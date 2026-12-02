@@ -51,7 +51,9 @@ pub(crate) fn apply_predictor_transform(
             let end_index = (y * width + ((block_x + 1) << size_bits).min(width)) * 4;
 
             match predictor {
-                0 => apply_predictor_transform_0(image_data, start_index..end_index, width),
+                0 | 14 | 15 => {
+                    apply_predictor_transform_0(image_data, start_index..end_index, width)
+                }
                 1 => apply_predictor_transform_1(image_data, start_index..end_index, width),
                 2 => apply_predictor_transform_2(image_data, start_index..end_index, width),
                 3 => apply_predictor_transform_3(image_data, start_index..end_index, width),
@@ -712,5 +714,36 @@ mod benches {
         b.iter(|| {
             super::apply_subtract_green_transform(black_box(&mut data));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_predictor_transform;
+
+    #[test]
+    fn predictor_modes_14_and_15_match_mode_0() {
+        let width = 2u16;
+        let height = 2u16;
+        let size_bits = 2u8;
+        let initial = [
+            10u8, 20, 30, 1, // (0, 0)
+            40, 50, 60, 2, // (1, 0)
+            70, 80, 90, 3, // (0, 1)
+            11, 22, 33, 4, // (1, 1) - interior pixel predicted using block mode
+        ];
+
+        let mut expected = initial;
+        apply_predictor_transform(&mut expected, width, height, size_bits, &[0, 0, 0, 0]).unwrap();
+
+        for mode in [14u8, 15u8] {
+            let mut actual = initial;
+            apply_predictor_transform(&mut actual, width, height, size_bits, &[0, mode, 0, 0])
+                .unwrap();
+            assert_eq!(
+                actual, expected,
+                "predictor mode {mode} should match mode 0"
+            );
+        }
     }
 }
