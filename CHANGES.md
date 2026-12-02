@@ -1,5 +1,20 @@
 # Release Notes
 
+### Version 0.2.5
+
+Changes:
+ - Added initial support for lossy encoding via `EncoderParams` (#161, #164,
+   #167, #170)
+ - Made lossless encoder output deterministic when Huffman code lengths are tied
+   (#201)
+
+Bug fixes:
+ - Fixed several compositing bugs for animated images (#171, #178, #214)
+ - Fixed off-by-one error in alpha blending (#210)
+ - Fixed `reset_animation` not resetting the full animation state (#216)
+ - Fixed decoding of lossless images with a width or height of exactly 16384
+   pixels (#179)
+
 ### Version 0.2.4
 
 Changes:
