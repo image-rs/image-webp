@@ -46,7 +46,13 @@ pub(crate) fn apply_predictor_transform(
     for y in 1..height {
         for block_x in 0..block_xsize {
             let block_index = (y >> size_bits) * block_xsize + block_x;
-            let predictor = predictor_data[block_index * 4 + 1];
+            // The predictor mode is the low 4 bits of the green channel of the
+            // predictor sub-image (RFC 9649 §4.1). Match the reference decoder,
+            // which reads it as `(argb >> 8) & 0xf` and whose `VP8LPredictorsAdd`
+            // table maps the two unused indices 14 and 15 to predictor 0. Without
+            // this mask a block with a green value above 13 would fall through to
+            // the `_` arm and be left unpredicted, decoding differently from libwebp.
+            let predictor = predictor_data[block_index * 4 + 1] & 0x0f;
             let start_index = (y * width + (block_x << size_bits).max(1)) * 4;
             let end_index = (y * width + ((block_x + 1) << size_bits).min(width)) * 4;
 
@@ -65,7 +71,10 @@ pub(crate) fn apply_predictor_transform(
                 11 => apply_predictor_transform_11(image_data, start_index..end_index, width),
                 12 => apply_predictor_transform_12(image_data, start_index..end_index, width),
                 13 => apply_predictor_transform_13(image_data, start_index..end_index, width),
-                _ => {}
+                // Indices 14 and 15 are the padding entries of libwebp's
+                // `VP8LPredictorsAdd` table and behave as predictor 0.
+                14 | 15 => apply_predictor_transform_0(image_data, start_index..end_index, width),
+                _ => unreachable!("predictor mode is masked to 0..=15"),
             }
         }
     }
@@ -712,5 +721,42 @@ mod benches {
         b.iter(|| {
             super::apply_subtract_green_transform(black_box(&mut data));
         });
+    }
+}
+
+#[cfg(test)]
+mod predictor_mode_tests {
+    use super::apply_predictor_transform;
+
+    // Runs the predictor transform over a 2x2 image whose single predictor
+    // block uses `mode`, and returns the resulting pixel buffer.
+    fn run_with_mode(mode: u8) -> Vec<u8> {
+        let width = 2u16;
+        let height = 2u16;
+        let size_bits = 1u8;
+        // Deterministic, non-trivial starting pixels.
+        let mut image_data: Vec<u8> = (0..16u8).map(|v| v.wrapping_mul(17)).collect();
+        // One predictor block; green channel (index 1) carries the mode.
+        let mut predictor_data = vec![0u8; 4];
+        predictor_data[1] = mode;
+        apply_predictor_transform(&mut image_data, width, height, size_bits, &predictor_data)
+            .unwrap();
+        image_data
+    }
+
+    // RFC 9649 defines predictor modes 0..=13. libwebp masks the mode with
+    // `& 0xf` and maps the padding indices 14 and 15 to predictor 0, so bytes
+    // above 13 must decode identically to mode 0 rather than being skipped.
+    #[test]
+    fn modes_above_13_match_predictor_0() {
+        let baseline = run_with_mode(0);
+        for mode in [14u8, 15, 16, 30] {
+            assert_eq!(
+                run_with_mode(mode),
+                baseline,
+                "predictor green value {mode} should decode as mode {}",
+                mode & 0x0f,
+            );
+        }
     }
 }
