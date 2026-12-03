@@ -50,6 +50,17 @@ pub(crate) fn idct4x4(block: &mut [i32]) {
     }
 }
 
+pub(crate) fn idct4x4_to_residue(block: &mut [i32; 16]) -> bool {
+    if block[1..].iter().all(|&c| c == 0) {
+        let dc = ((i64::from(block[0]) + 4) >> 3) as i32;
+        block.fill(dc);
+        dc != 0
+    } else {
+        idct4x4(block);
+        true
+    }
+}
+
 // 14.3 inverse walsh-hadamard transform, used in decoding
 pub(crate) fn iwht4x4(block: &mut [i32]) {
     // Perform one length check up front to avoid subsequent bounds checks in this function
@@ -180,5 +191,18 @@ mod tests {
         idct4x4(&mut inverse_dct_block);
 
         assert_eq!(BLOCK, inverse_dct_block);
+    }
+
+    #[test]
+    fn dc_only_residue_is_the_inverse_dct() {
+        for dc in (-32..=32).chain([i32::MIN, -1000, 1000, i32::MAX]) {
+            let mut residue = [0; 16];
+            residue[0] = dc;
+            let mut idct = residue;
+            let non_zero = idct4x4_to_residue(&mut residue);
+            idct4x4(&mut idct);
+            assert_eq!(residue, idct, "dc {dc}");
+            assert_eq!(non_zero, residue.iter().any(|&v| v != 0), "dc {dc}");
+        }
     }
 }

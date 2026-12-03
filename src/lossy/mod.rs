@@ -670,7 +670,14 @@ impl<R: Read> Vp8Decoder<R> {
         self.b.check(res, mb)
     }
 
-    fn intra_predict_luma(&mut self, mbx: usize, mby: usize, mb: &MacroBlock, resdata: &[i32]) {
+    fn intra_predict_luma(
+        &mut self,
+        mbx: usize,
+        mby: usize,
+        mb: &MacroBlock,
+        resdata: &[i32],
+        non_zero_blocks: u32,
+    ) {
         let stride = 1usize + 16 + 4;
         let mw = self.mbwidth as usize;
         let mut ws = create_border_luma(mbx, mby, mw, &self.top_border_y, &self.left_border_y);
@@ -680,13 +687,16 @@ impl<R: Read> Vp8Decoder<R> {
             LumaMode::H => predict_hpred(&mut ws, 16, 1, 1, stride),
             LumaMode::TM => predict_tmpred(&mut ws, 16, 1, 1, stride),
             LumaMode::DC => predict_dcpred(&mut ws, 16, stride, mby != 0, mbx != 0),
-            LumaMode::B => predict_4x4(&mut ws, stride, &mb.bpred, resdata),
+            LumaMode::B => predict_4x4(&mut ws, stride, &mb.bpred, resdata, non_zero_blocks),
         }
 
-        if mb.luma_mode != LumaMode::B {
+        if mb.luma_mode != LumaMode::B && non_zero_blocks & 0xffff != 0 {
             for y in 0usize..4 {
                 for x in 0usize..4 {
                     let i = x + y * 4;
+                    if non_zero_blocks & (1 << i) == 0 {
+                        continue;
+                    }
                     // Create a reference to a [i32; 16] array for add_residue (slices of size 16 do not work).
                     let rb: &[i32; 16] = resdata[i * 16..][..16].try_into().unwrap();
                     let y0 = 1 + y * 4;
@@ -703,24 +713,22 @@ impl<R: Read> Vp8Decoder<R> {
             *left = ws[(i + 1) * stride + 16];
         }
 
-        for (top, &w) in self.top_border_y[mbx * 16..][..16]
-            .iter_mut()
-            .zip(&ws[16 * stride + 1..][..16])
-        {
-            *top = w;
-        }
+        self.top_border_y[mbx * 16..][..16].copy_from_slice(&ws[16 * stride + 1..][..16]);
 
         for y in 0usize..16 {
-            for (ybuf, &ws) in self.frame.ybuf[(mby * 16 + y) * mw * 16 + mbx * 16..][..16]
-                .iter_mut()
-                .zip(ws[(1 + y) * stride + 1..][..16].iter())
-            {
-                *ybuf = ws;
-            }
+            self.frame.ybuf[(mby * 16 + y) * mw * 16 + mbx * 16..][..16]
+                .copy_from_slice(&ws[(1 + y) * stride + 1..][..16]);
         }
     }
 
-    fn intra_predict_chroma(&mut self, mbx: usize, mby: usize, mb: &MacroBlock, resdata: &[i32]) {
+    fn intra_predict_chroma(
+        &mut self,
+        mbx: usize,
+        mby: usize,
+        mb: &MacroBlock,
+        resdata: &[i32],
+        non_zero_blocks: u32,
+    ) {
         let stride = 1usize + 8;
 
         let mw = self.mbwidth as usize;
@@ -748,18 +756,21 @@ impl<R: Read> Vp8Decoder<R> {
             }
         }
 
-        for y in 0usize..2 {
-            for x in 0usize..2 {
-                let i = x + y * 2;
-                let urb: &[i32; 16] = resdata[16 * 16 + i * 16..][..16].try_into().unwrap();
-
-                let y0 = 1 + y * 4;
-                let x0 = 1 + x * 4;
-                add_residue(&mut uws, urb, y0, x0, stride);
-
-                let vrb: &[i32; 16] = resdata[20 * 16 + i * 16..][..16].try_into().unwrap();
-
-                add_residue(&mut vws, vrb, y0, x0, stride);
+        if non_zero_blocks >> 16 != 0 {
+            for y in 0usize..2 {
+                for x in 0usize..2 {
+                    let i = x + y * 2;
+                    let y0 = 1 + y * 4;
+                    let x0 = 1 + x * 4;
+                    if non_zero_blocks & (1 << (16 + i)) != 0 {
+                        let urb: &[i32; 16] = resdata[16 * 16 + i * 16..][..16].try_into().unwrap();
+                        add_residue(&mut uws, urb, y0, x0, stride);
+                    }
+                    if non_zero_blocks & (1 << (20 + i)) != 0 {
+                        let vrb: &[i32; 16] = resdata[20 * 16 + i * 16..][..16].try_into().unwrap();
+                        add_residue(&mut vws, vrb, y0, x0, stride);
+                    }
+                }
             }
         }
 
@@ -770,15 +781,8 @@ impl<R: Read> Vp8Decoder<R> {
             let uv_buf_index = (mby * 8 + y) * mw * 8 + mbx * 8;
             let ws_index = (1 + y) * stride + 1;
 
-            for (((ub, vb), &uw), &vw) in self.frame.ubuf[uv_buf_index..][..8]
-                .iter_mut()
-                .zip(self.frame.vbuf[uv_buf_index..][..8].iter_mut())
-                .zip(uws[ws_index..][..8].iter())
-                .zip(vws[ws_index..][..8].iter())
-            {
-                *ub = uw;
-                *vb = vw;
-            }
+            self.frame.ubuf[uv_buf_index..][..8].copy_from_slice(&uws[ws_index..][..8]);
+            self.frame.vbuf[uv_buf_index..][..8].copy_from_slice(&vws[ws_index..][..8]);
         }
     }
 
@@ -876,9 +880,10 @@ impl<R: Read> Vp8Decoder<R> {
         mb: &mut MacroBlock,
         mbx: usize,
         p: usize,
-    ) -> Result<[i32; 384], DecodingError> {
+        blocks: &mut [i32; 384],
+    ) -> Result<u32, DecodingError> {
         let sindex = mb.segmentid as usize;
-        let mut blocks = [0i32; 384];
+        let mut non_zero_blocks = 0u32;
         let mut plane = if mb.luma_mode == LumaMode::B {
             Plane::YCoeff0
         } else {
@@ -919,7 +924,9 @@ impl<R: Read> Vp8Decoder<R> {
 
                 if block[0] != 0 || n {
                     mb.non_zero_dct = true;
-                    transform::idct4x4(block);
+                    if transform::idct4x4_to_residue(block) {
+                        non_zero_blocks |= 1 << i;
+                    }
                 }
 
                 left = if n { 1 } else { 0 };
@@ -948,7 +955,9 @@ impl<R: Read> Vp8Decoder<R> {
                         self.read_coefficients(block, p, plane, complexity as usize, dcq, acq)?;
                     if block[0] != 0 || n {
                         mb.non_zero_dct = true;
-                        transform::idct4x4(block);
+                        if transform::idct4x4_to_residue(block) {
+                            non_zero_blocks |= 1 << i;
+                        }
                     }
 
                     left = if n { 1 } else { 0 };
@@ -959,7 +968,7 @@ impl<R: Read> Vp8Decoder<R> {
             }
         }
 
-        Ok(blocks)
+        Ok(non_zero_blocks)
     }
 
     /// Does loop filtering on the macroblock
@@ -1258,8 +1267,9 @@ impl<R: Read> Vp8Decoder<R> {
 
             for mbx in 0..self.mbwidth as usize {
                 let mut mb = self.read_macroblock_header(mbx)?;
-                let blocks = if !mb.coeffs_skipped {
-                    self.read_residual_data(&mut mb, mbx, p)?
+                let mut blocks = [0i32; 384];
+                let non_zero_blocks = if !mb.coeffs_skipped {
+                    self.read_residual_data(&mut mb, mbx, p, &mut blocks)?
                 } else {
                     if mb.luma_mode != LumaMode::B {
                         self.left.complexity[0] = 0;
@@ -1271,11 +1281,11 @@ impl<R: Read> Vp8Decoder<R> {
                         self.top[mbx].complexity[i] = 0;
                     }
 
-                    [0i32; 384]
+                    0
                 };
 
-                self.intra_predict_luma(mbx, mby, &mb, &blocks);
-                self.intra_predict_chroma(mbx, mby, &mb, &blocks);
+                self.intra_predict_luma(mbx, mby, &mb, &blocks, non_zero_blocks);
+                self.intra_predict_chroma(mbx, mby, &mb, &blocks, non_zero_blocks);
 
                 self.macroblocks.push(mb);
             }
@@ -1313,10 +1323,5 @@ fn set_chroma_border(
         *left = chroma_block[(i + 1) * stride + 8];
     }
 
-    for (top, &w) in top_border[mbx * 8..][..8]
-        .iter_mut()
-        .zip(&chroma_block[8 * stride + 1..][..8])
-    {
-        *top = w;
-    }
+    top_border[mbx * 8..][..8].copy_from_slice(&chroma_block[8 * stride + 1..][..8]);
 }
