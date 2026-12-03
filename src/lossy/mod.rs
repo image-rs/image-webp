@@ -876,9 +876,9 @@ impl<R: Read> Vp8Decoder<R> {
         mb: &mut MacroBlock,
         mbx: usize,
         p: usize,
-    ) -> Result<[i32; 384], DecodingError> {
+        blocks: &mut [i32; 384],
+    ) -> Result<(), DecodingError> {
         let sindex = mb.segmentid as usize;
-        let mut blocks = [0i32; 384];
         let mut plane = if mb.luma_mode == LumaMode::B {
             Plane::YCoeff0
         } else {
@@ -959,7 +959,7 @@ impl<R: Read> Vp8Decoder<R> {
             }
         }
 
-        Ok(blocks)
+        Ok(())
     }
 
     /// Does loop filtering on the macroblock
@@ -1258,8 +1258,9 @@ impl<R: Read> Vp8Decoder<R> {
 
             for mbx in 0..self.mbwidth as usize {
                 let mut mb = self.read_macroblock_header(mbx)?;
-                let blocks = if !mb.coeffs_skipped {
-                    self.read_residual_data(&mut mb, mbx, p)?
+                let mut blocks = [0i32; 384];
+                if !mb.coeffs_skipped {
+                    self.read_residual_data(&mut mb, mbx, p, &mut blocks)?;
                 } else {
                     if mb.luma_mode != LumaMode::B {
                         self.left.complexity[0] = 0;
@@ -1270,9 +1271,7 @@ impl<R: Read> Vp8Decoder<R> {
                         self.left.complexity[i] = 0;
                         self.top[mbx].complexity[i] = 0;
                     }
-
-                    [0i32; 384]
-                };
+                }
 
                 self.intra_predict_luma(mbx, mby, &mb, &blocks);
                 self.intra_predict_chroma(mbx, mby, &mb, &blocks);
