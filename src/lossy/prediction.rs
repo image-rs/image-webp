@@ -24,22 +24,14 @@ pub(crate) fn create_border_luma(
     {
         let above = &mut ws[1..stride];
         if mby == 0 {
-            for above in above.iter_mut() {
-                *above = 127;
-            }
+            above.fill(127);
         } else {
-            for (above, &top) in above[..16].iter_mut().zip(&top[mbx * 16..]) {
-                *above = top;
-            }
+            above[..16].copy_from_slice(&top[mbx * 16..][..16]);
 
             if mbx == mbw - 1 {
-                for above in &mut above[16..] {
-                    *above = top[mbx * 16 + 15];
-                }
+                above[16..].fill(top[mbx * 16 + 15]);
             } else {
-                for (above, &top) in above[16..].iter_mut().zip(&top[mbx * 16 + 16..]) {
-                    *above = top;
-                }
+                above[16..].copy_from_slice(&top[mbx * 16 + 16..][..4]);
             }
         }
     }
@@ -90,13 +82,9 @@ pub(crate) fn create_border_chroma(
     {
         let above = &mut chroma_block[1..stride];
         if mby == 0 {
-            for above in above.iter_mut() {
-                *above = 127;
-            }
+            above.fill(127);
         } else {
-            for (above, &top) in above.iter_mut().zip(&top[mbx * 8..]) {
-                *above = top;
-            }
+            above.copy_from_slice(&top[mbx * 8..][..8]);
         }
     }
 
@@ -194,11 +182,10 @@ pub(crate) fn predict_vpred(a: &mut [u8], size: usize, x0: usize, y0: usize, str
     // This pass copies the top row to the rows below it.
     let (above, curr) = a.split_at_mut(stride * y0);
     let above_slice = &above[x0..];
+    let len = (stride - 1).min(above_slice.len());
 
     for curr_chunk in curr.chunks_exact_mut(stride).take(size) {
-        for (curr, &above) in curr_chunk[1..].iter_mut().zip(above_slice) {
-            *curr = above;
-        }
+        curr_chunk[1..1 + len].copy_from_slice(&above_slice[..len]);
     }
 }
 
