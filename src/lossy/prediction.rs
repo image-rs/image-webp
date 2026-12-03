@@ -10,6 +10,7 @@ pub(crate) const LUMA_BLOCK_SIZE: usize = (1 + 16 + 4) * (1 + 16);
 pub(crate) const LUMA_STRIDE: usize = 1 + 16 + 4;
 
 /// Creates a luma block with border used for luma prediction
+#[inline]
 pub(crate) fn create_border_luma(
     mbx: usize,
     mby: usize,
@@ -69,6 +70,7 @@ pub(crate) const CHROMA_BLOCK_SIZE: usize = (8 + 1) * (8 + 1);
 pub(crate) const CHROMA_STRIDE: usize = 8 + 1;
 
 /// Creates a chroma block with border used for chroma prediction
+#[inline]
 pub(crate) fn create_border_chroma(
     mbx: usize,
     mby: usize,
@@ -118,6 +120,7 @@ pub(crate) fn create_border_chroma(
 //
 // Clippy suggests the clamp method, but it seems to optimize worse as of rustc 1.82.0 nightly.
 #[allow(clippy::manual_clamp)]
+#[inline]
 pub(crate) fn add_residue(
     pblock: &mut [u8],
     rblock: &[i32; 16],
@@ -144,6 +147,7 @@ fn avg2(this: u8, right: u8) -> u8 {
     avg as u8
 }
 
+#[inline]
 pub(crate) fn predict_4x4(
     ws: &mut [u8],
     stride: usize,
@@ -178,6 +182,7 @@ pub(crate) fn predict_4x4(
     }
 }
 
+#[inline]
 pub(crate) fn predict_vpred(a: &mut [u8], size: usize, x0: usize, y0: usize, stride: usize) {
     // This pass copies the top row to the rows below it.
     let (above, curr) = a.split_at_mut(stride * y0);
@@ -189,6 +194,7 @@ pub(crate) fn predict_vpred(a: &mut [u8], size: usize, x0: usize, y0: usize, str
     }
 }
 
+#[inline]
 pub(crate) fn predict_hpred(a: &mut [u8], size: usize, x0: usize, y0: usize, stride: usize) {
     // This pass copies the first value of a row to the values right of it.
     for chunk in a.chunks_exact_mut(stride).skip(y0).take(size) {
@@ -197,6 +203,7 @@ pub(crate) fn predict_hpred(a: &mut [u8], size: usize, x0: usize, y0: usize, str
     }
 }
 
+#[inline]
 pub(crate) fn predict_dcpred(a: &mut [u8], size: usize, stride: usize, above: bool, left: bool) {
     let mut sum = 0;
     let mut shf = if size == 8 { 2 } else { 3 };
@@ -230,6 +237,7 @@ pub(crate) fn predict_dcpred(a: &mut [u8], size: usize, stride: usize, above: bo
 
 // Clippy suggests the clamp method, but it seems to optimize worse as of rustc 1.82.0 nightly.
 #[allow(clippy::manual_clamp)]
+#[inline]
 pub(crate) fn predict_tmpred(a: &mut [u8], size: usize, x0: usize, y0: usize, stride: usize) {
     // The formula for tmpred is:
     // X_ij = L_i + A_j - P (i, j=0, 1, 2, 3)
