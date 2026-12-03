@@ -104,31 +104,37 @@ pub(crate) fn fill_rgb_buffer_fancy<const BPP: usize>(
         .windows(chroma_buffer_width * 2)
         .step_by(chroma_buffer_width);
 
-    for (((row_buffer, y_rows), u_rows), v_rows) in (&mut main_row_chunks)
-        .zip(&mut main_y_chunks)
-        .zip(&mut main_u_windows)
-        .zip(&mut main_v_windows)
-    {
-        let (u_row_1, u_row_2) = u_rows.split_at(chroma_buffer_width);
-        let (v_row_1, v_row_2) = v_rows.split_at(chroma_buffer_width);
-        let (row_buf_1, row_buf_2) = row_buffer.split_at_mut(width * BPP);
-        let (y_row_1, y_row_2) = y_rows.split_at(buffer_width);
-        fill_row_fancy_with_2_uv_rows::<BPP>(
-            row_buf_1,
-            &y_row_1[..width],
-            &u_row_1[..chroma_width],
-            &u_row_2[..chroma_width],
-            &v_row_1[..chroma_width],
-            &v_row_2[..chroma_width],
-        );
-        fill_row_fancy_with_2_uv_rows::<BPP>(
-            row_buf_2,
-            &y_row_2[..width],
-            &u_row_2[..chroma_width],
-            &u_row_1[..chroma_width],
-            &v_row_2[..chroma_width],
-            &v_row_1[..chroma_width],
-        );
+    if height > 2 {
+        let mut upsampled = vec![0; 2 * width];
+
+        for (((row_buffer, y_rows), u_rows), v_rows) in (&mut main_row_chunks)
+            .zip(&mut main_y_chunks)
+            .zip(&mut main_u_windows)
+            .zip(&mut main_v_windows)
+        {
+            let (u_row_1, u_row_2) = u_rows.split_at(chroma_buffer_width);
+            let (v_row_1, v_row_2) = v_rows.split_at(chroma_buffer_width);
+            let (row_buf_1, row_buf_2) = row_buffer.split_at_mut(width * BPP);
+            let (y_row_1, y_row_2) = y_rows.split_at(buffer_width);
+            fill_row_fancy_with_2_uv_rows::<BPP>(
+                row_buf_1,
+                &y_row_1[..width],
+                &u_row_1[..chroma_width],
+                &u_row_2[..chroma_width],
+                &v_row_1[..chroma_width],
+                &v_row_2[..chroma_width],
+                &mut upsampled,
+            );
+            fill_row_fancy_with_2_uv_rows::<BPP>(
+                row_buf_2,
+                &y_row_2[..width],
+                &u_row_2[..chroma_width],
+                &u_row_1[..chroma_width],
+                &v_row_2[..chroma_width],
+                &v_row_1[..chroma_width],
+                &mut upsampled,
+            );
+        }
     }
 
     let final_row_buffer = main_row_chunks.into_remainder();
@@ -159,63 +165,56 @@ fn fill_row_fancy_with_2_uv_rows<const BPP: usize>(
     u_row_2: &[u8],
     v_row_1: &[u8],
     v_row_2: &[u8],
+    upsampled: &mut [u8],
 ) {
-    // need to do left pixel separately since it will only have one u/v value
+    let (u_upsampled, v_upsampled) = upsampled.split_at_mut(y_row.len());
+    upsample_chroma_row(u_upsampled, u_row_1, u_row_2);
+    upsample_chroma_row(v_upsampled, v_row_1, v_row_2);
+    for (((rgb, &y), &u), &v) in row_buffer
+        .chunks_exact_mut(BPP)
+        .zip(y_row)
+        .zip(u_upsampled.iter())
+        .zip(v_upsampled.iter())
     {
-        let rgb1 = &mut row_buffer[0..3];
-        let y_value = y_row[0];
-        // first pixel uses the first u/v as the main one
-        let u_value = get_fancy_chroma_value(u_row_1[0], u_row_1[0], u_row_2[0], u_row_2[0]);
-        let v_value = get_fancy_chroma_value(v_row_1[0], v_row_1[0], v_row_2[0], v_row_2[0]);
-        set_pixel(rgb1, y_value, u_value, v_value);
+        let [r, g, b] = yuv_to_rgb_16(y, u, v);
+        rgb[0] = r;
+        rgb[1] = g;
+        rgb[2] = b;
     }
+}
 
-    let rest_row_buffer = &mut row_buffer[BPP..];
-    let rest_y_row = &y_row[1..];
+#[inline(always)]
+fn yuv_to_rgb_16(y: u8, u: u8, v: u8) -> [u8; 3] {
+    #[inline(always)]
+    fn mulhi(v: u8, coeff: u16) -> u16 {
+        u16::from(v) * (coeff >> 8) + ((u16::from(v) * (coeff & 0xff)) >> 8)
+    }
+    #[inline(always)]
+    fn clip(v: u16) -> u8 {
+        (v >> 6).min(255) as u8
+    }
+    let y = mulhi(y, 19077);
+    [
+        clip((y + mulhi(v, 26149)).saturating_sub(14234)),
+        clip((y + 8708).saturating_sub(mulhi(u, 6419) + mulhi(v, 13320))),
+        clip((y + mulhi(u, 33050)).saturating_sub(17685)),
+    ]
+}
 
-    // we do two pixels at a time since they share the same u/v values
-    let mut main_row_chunks = rest_row_buffer.chunks_exact_mut(BPP * 2);
-    let mut main_y_chunks = rest_y_row.chunks_exact(2);
-
-    for (((((rgb, y_val), u_val_1), u_val_2), v_val_1), v_val_2) in (&mut main_row_chunks)
-        .zip(&mut main_y_chunks)
-        .zip(u_row_1.windows(2))
-        .zip(u_row_2.windows(2))
-        .zip(v_row_1.windows(2))
-        .zip(v_row_2.windows(2))
+fn upsample_chroma_row(upsampled: &mut [u8], row_1: &[u8], row_2: &[u8]) {
+    upsampled[0] = get_fancy_chroma_value(row_1[0], row_1[0], row_2[0], row_2[0]);
+    let pairs = (upsampled.len() - 1) / 2;
+    for ((pixels, (&a, &b)), (&c, &d)) in upsampled[1..][..2 * pairs]
+        .chunks_exact_mut(2)
+        .zip(row_1.iter().zip(&row_1[1..]))
+        .zip(row_2.iter().zip(&row_2[1..]))
     {
-        {
-            let rgb1 = &mut rgb[0..3];
-            let y_value = y_val[0];
-            // first pixel uses the first u/v as the main one
-            let u_value = get_fancy_chroma_value(u_val_1[0], u_val_1[1], u_val_2[0], u_val_2[1]);
-            let v_value = get_fancy_chroma_value(v_val_1[0], v_val_1[1], v_val_2[0], v_val_2[1]);
-            set_pixel(rgb1, y_value, u_value, v_value);
-        }
-        {
-            let rgb2 = &mut rgb[BPP..];
-            let y_value = y_val[1];
-            let u_value = get_fancy_chroma_value(u_val_1[1], u_val_1[0], u_val_2[1], u_val_2[0]);
-            let v_value = get_fancy_chroma_value(v_val_1[1], v_val_1[0], v_val_2[1], v_val_2[0]);
-            set_pixel(rgb2, y_value, u_value, v_value);
-        }
+        pixels[0] = get_fancy_chroma_value(a, b, c, d);
+        pixels[1] = get_fancy_chroma_value(b, a, d, c);
     }
-
-    let final_pixel = main_row_chunks.into_remainder();
-    let final_y = main_y_chunks.remainder();
-
-    if let (rgb, [y_value]) = (final_pixel, final_y) {
-        let final_u_1 = *u_row_1.last().unwrap();
-        let final_u_2 = *u_row_2.last().unwrap();
-
-        let final_v_1 = *v_row_1.last().unwrap();
-        let final_v_2 = *v_row_2.last().unwrap();
-
-        let rgb1 = &mut rgb[0..3];
-        // first pixel uses the first u/v as the main one
-        let u_value = get_fancy_chroma_value(final_u_1, final_u_1, final_u_2, final_u_2);
-        let v_value = get_fancy_chroma_value(final_v_1, final_v_1, final_v_2, final_v_2);
-        set_pixel(rgb1, *y_value, u_value, v_value);
+    if upsampled.len() % 2 == 0 {
+        let (a, c) = (row_1[pairs], row_2[pairs]);
+        upsampled[2 * pairs + 1] = get_fancy_chroma_value(a, a, c, c);
     }
 }
 
@@ -569,6 +568,87 @@ mod tests {
         }
 
         assert_eq!(rgb_buffer, upsampled_rgb_buffer);
+    }
+
+    #[test]
+    fn yuv_to_rgb_16_is_yuv_to_rgb() {
+        for y in 0..=255 {
+            let rs: [u8; 256] = core::array::from_fn(|v| yuv_to_r(y, v as u8));
+            for u in 0..=255 {
+                let b = yuv_to_b(y, u);
+                for v in 0..=255 {
+                    let rgb = [rs[usize::from(v)], yuv_to_g(y, u, v), b];
+                    assert_eq!(yuv_to_rgb_16(y, u, v), rgb, "y {y} u {u} v {v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fancy_upsampling_edges_and_rgba() {
+        for width in 1usize..=9 {
+            for height in 1usize..=4 {
+                let buffer_width = width.div_ceil(16) * 16;
+                let chroma_bw = buffer_width / 2;
+                let chroma_h = height.div_ceil(2);
+                let y: Vec<u8> = (0..height * buffer_width)
+                    .map(|i| ((i * 37 + 11) & 0xff) as u8)
+                    .collect();
+                let u: Vec<u8> = (0..chroma_h * chroma_bw)
+                    .map(|i| ((i * 53 + 29) & 0xff) as u8)
+                    .collect();
+                let v: Vec<u8> = (0..chroma_h * chroma_bw)
+                    .map(|i| ((i * 71 + 43) & 0xff) as u8)
+                    .collect();
+
+                let mut rgb = vec![0u8; width * height * 3];
+                let mut rgba = vec![0xa5u8; width * height * 4];
+                fill_rgb_buffer_fancy::<3>(&mut rgb, &y, &u, &v, width, height, buffer_width);
+                fill_rgb_buffer_fancy::<4>(&mut rgba, &y, &u, &v, width, height, buffer_width);
+
+                for row in 0..height {
+                    for col in 0..width {
+                        let yv = y[row * buffer_width + col];
+                        let (r0, r1) = if row == 0 || (row == height - 1 && height % 2 == 0) {
+                            (row / 2, row / 2)
+                        } else if row % 2 == 1 {
+                            (row / 2, row / 2 + 1)
+                        } else {
+                            (row / 2, row / 2 - 1)
+                        };
+                        let (c0, c1) = if col == 0 || (col == width - 1 && width % 2 == 0) {
+                            (col / 2, col / 2)
+                        } else if col % 2 == 1 {
+                            (col / 2, col / 2 + 1)
+                        } else {
+                            (col / 2, col / 2 - 1)
+                        };
+                        let uv = |plane: &[u8]| {
+                            get_fancy_chroma_value(
+                                plane[r0 * chroma_bw + c0],
+                                plane[r0 * chroma_bw + c1],
+                                plane[r1 * chroma_bw + c0],
+                                plane[r1 * chroma_bw + c1],
+                            )
+                        };
+                        let (uu, vv) = (uv(&u), uv(&v));
+                        let expected = [yuv_to_r(yv, vv), yuv_to_g(yv, uu, vv), yuv_to_b(yv, uu)];
+                        let p = row * width + col;
+                        assert_eq!(
+                            rgb[p * 3..p * 3 + 3],
+                            expected,
+                            "{width}x{height} ({col},{row})"
+                        );
+                        assert_eq!(
+                            rgba[p * 4..p * 4 + 3],
+                            expected,
+                            "{width}x{height} ({col},{row})"
+                        );
+                        assert_eq!(rgba[p * 4 + 3], 0xa5, "alpha clobbered");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
