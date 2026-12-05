@@ -199,7 +199,9 @@ reftest!(
     tiny,
     lossless_indexed_1bit_palette,
     lossless_indexed_2bit_palette,
-    lossless_indexed_4bit_palette
+    lossless_indexed_4bit_palette,
+    lossless_58bit_backref_56,
+    lossless_58bit_backref_57
 );
 
 // Builds a minimal RIFF WebP containing only a VP8L header (no image data).
