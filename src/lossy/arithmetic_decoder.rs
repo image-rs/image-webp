@@ -603,7 +603,8 @@ impl FastReader<'_> {
         v
     }
 
-    fn fast_read_with_tree(&mut self, tree: &[TreeNode], mut node: TreeNode) -> i8 {
+    #[inline(always)]
+    pub(crate) fn fast_read_with_tree(&mut self, tree: &[TreeNode], mut node: TreeNode) -> i8 {
         loop {
             let prob = node.prob;
             let b = self.fast_read_bit(prob);

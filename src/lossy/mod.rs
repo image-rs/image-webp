@@ -624,20 +624,46 @@ impl<R: Read> Vp8Decoder<R> {
         match mb.luma_mode.into_intra() {
             // `LumaMode::B` - This is predicted individually
             None => {
+                let mut fast_bpred = [IntraMode::DC; 16];
+                let mut top_bpred = self.top[mbx].bpred;
+                let mut left_bpred = self.left.bpred;
+                let fast = self.b.fast();
+                let mut reader = fast.reader();
+                let mut valid = true;
                 for y in 0usize..4 {
                     for x in 0usize..4 {
-                        let top = self.top[mbx].bpred[x];
-                        let left = self.left.bpred[y];
-                        let intra = self.b.read_with_tree(
-                            &KEYFRAME_BPRED_MODE_NODES[top as usize][left as usize],
-                        );
-                        let intra = intra.or_accumulate(&mut res);
-                        let bmode = IntraMode::from_i8(intra)
-                            .ok_or(DecodingError::IntraPredictionModeInvalid(intra))?;
-                        mb.bpred[x + y * 4] = bmode;
+                        let tree = &KEYFRAME_BPRED_MODE_NODES[top_bpred[x] as usize]
+                            [left_bpred[y] as usize];
+                        let intra = reader.fast_read_with_tree(tree, tree[0]);
+                        if let Some(bmode) = IntraMode::from_i8(intra) {
+                            fast_bpred[x + y * 4] = bmode;
+                            top_bpred[x] = bmode;
+                            left_bpred[y] = bmode;
+                        } else {
+                            valid = false;
+                        }
+                    }
+                }
+                if valid && fast.commit_reader(reader, ()).is_some() {
+                    mb.bpred = fast_bpred;
+                    self.top[mbx].bpred = top_bpred;
+                    self.left.bpred = left_bpred;
+                } else {
+                    for y in 0usize..4 {
+                        for x in 0usize..4 {
+                            let top = self.top[mbx].bpred[x];
+                            let left = self.left.bpred[y];
+                            let intra = self.b.read_with_tree(
+                                &KEYFRAME_BPRED_MODE_NODES[top as usize][left as usize],
+                            );
+                            let intra = intra.or_accumulate(&mut res);
+                            let bmode = IntraMode::from_i8(intra)
+                                .ok_or(DecodingError::IntraPredictionModeInvalid(intra))?;
+                            mb.bpred[x + y * 4] = bmode;
 
-                        self.top[mbx].bpred[x] = bmode;
-                        self.left.bpred[y] = bmode;
+                            self.top[mbx].bpred[x] = bmode;
+                            self.left.bpred[y] = bmode;
+                        }
                     }
                 }
             }
@@ -1458,5 +1484,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vp8_fast_bpred_matches_cold() {
+        let mut state: u64 = 0x243f_6a88_85a3_08d3;
+        let top_init = [IntraMode::VE, IntraMode::HE, IntraMode::LD, IntraMode::RD];
+        let left_init = [IntraMode::TM, IntraMode::VR, IntraMode::VL, IntraMode::HD];
+        let mut b_ok = 0usize;
+        let mut b_err = 0usize;
+
+        for &len in &[2usize, 3, 4, 5, 7, 8, 12, 32, 64] {
+            for case in 0..8 {
+                let mut chunks = make_test_chunks(len, case, &mut state);
+                // Keep the first byte < 128 so `KEYFRAME_YMODE_NODES` (prob 145) selects `LumaMode::B`.
+                chunks[0][0] &= 0x7F;
+
+                let mut fast_vp8 = Vp8Decoder::new(&[][..]);
+                fast_vp8.top = vec![PreviousMacroBlock {
+                    bpred: top_init,
+                    complexity: [0; 9],
+                }];
+                fast_vp8.left.bpred = left_init;
+                let _ = fast_vp8.b.init(chunks.clone(), len);
+
+                let mut cold_dec = ArithmeticDecoder::new();
+                let _ = cold_dec.init(chunks, len);
+                let mut cold_res = cold_dec.start_accumulated_result();
+                let cold_luma = cold_dec
+                    .read_with_tree(&KEYFRAME_YMODE_NODES)
+                    .or_accumulate(&mut cold_res);
+                assert_eq!(LumaMode::from_i8(cold_luma), Some(LumaMode::B));
+                let mut cold_top = top_init;
+                let mut cold_left = left_init;
+                let mut cold_bpred = [IntraMode::DC; 16];
+                for y in 0usize..4 {
+                    for x in 0usize..4 {
+                        let intra = cold_dec
+                            .read_with_tree(
+                                &KEYFRAME_BPRED_MODE_NODES[cold_top[x] as usize]
+                                    [cold_left[y] as usize],
+                            )
+                            .or_accumulate(&mut cold_res);
+                        let bmode = IntraMode::from_i8(intra).unwrap();
+                        cold_bpred[x + y * 4] = bmode;
+                        cold_top[x] = bmode;
+                        cold_left[y] = bmode;
+                    }
+                }
+                let cold_chroma = ChromaMode::from_i8(
+                    cold_dec
+                        .read_with_tree(&KEYFRAME_UV_MODE_NODES)
+                        .or_accumulate(&mut cold_res),
+                )
+                .unwrap();
+                let cold_out = cold_dec.check(cold_res, (cold_bpred, cold_chroma));
+
+                let fast_out = fast_vp8.read_macroblock_header(0);
+                assert_eq!(fast_out.is_ok(), cold_out.is_ok(), "len={len} case={case}");
+                if let (Ok(mb), Ok((exp_bpred, exp_chroma))) = (fast_out, cold_out) {
+                    b_ok += 1;
+                    assert_eq!(mb.luma_mode, LumaMode::B);
+                    assert_eq!(mb.bpred, exp_bpred);
+                    assert_eq!(mb.chroma_mode, exp_chroma);
+                    assert_eq!(fast_vp8.top[0].bpred, exp_bpred[12..16]);
+                    assert_eq!(fast_vp8.left.bpred, cold_left);
+                    let mut rf = fast_vp8.b.start_accumulated_result();
+                    let mut rc = cold_dec.start_accumulated_result();
+                    let bf = fast_vp8.b.read_bool(128).or_accumulate(&mut rf);
+                    let bc = cold_dec.read_bool(128).or_accumulate(&mut rc);
+                    assert_eq!(fast_vp8.b.check(rf, bf).ok(), cold_dec.check(rc, bc).ok());
+                } else {
+                    b_err += 1;
+                }
+            }
+        }
+        assert!(b_ok > 0 && b_err > 0);
     }
 }
