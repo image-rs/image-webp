@@ -128,64 +128,92 @@ pub(crate) fn composite_frame(
     }
 }
 
-pub(crate) fn get_alpha_predictor(
-    x: usize,
-    y: usize,
+// Plain per-pixel equivalent is `tests::apply_alpha_reference`.
+pub(crate) fn apply_alpha_channel(
+    rgba: &mut [u8],
     width: usize,
-    filtering_method: FilteringMethod,
-    image_slice: &[u8],
-) -> u8 {
-    match filtering_method {
-        FilteringMethod::None => 0,
+    height: usize,
+    alpha_chunk: &AlphaChunk,
+) {
+    // Reachable on animated ALPH+VP8 with height == 0 under UpsamplingMethod::Simple (removable once #219 lands).
+    if width == 0 || height == 0 {
+        return;
+    }
+    let row_bytes = width * 4;
+    let rgba = &mut rgba[..row_bytes * height];
+    let alpha = &alpha_chunk.data[..width * height];
+
+    if matches!(alpha_chunk.filtering_method, FilteringMethod::None) {
+        for (px, &a) in rgba.chunks_exact_mut(4).zip(alpha) {
+            px[3] = a;
+        }
+        return;
+    }
+
+    let (first_rgba, rest_rgba) = rgba.split_at_mut(row_bytes);
+    let (first_alpha, rest_alpha) = alpha.split_at(width);
+    let mut left = 0u8;
+    for (px, &d) in first_rgba.chunks_exact_mut(4).zip(first_alpha) {
+        left = left.wrapping_add(d);
+        px[3] = left;
+    }
+
+    match alpha_chunk.filtering_method {
+        FilteringMethod::None => unreachable!(),
         FilteringMethod::Horizontal => {
-            if x == 0 && y == 0 {
-                0
-            } else if x == 0 {
-                let index = (y - 1) * width + x;
-                image_slice[index * 4 + 3]
-            } else {
-                let index = y * width + x - 1;
-                image_slice[index * 4 + 3]
+            let mut prev_first = first_rgba[3];
+            for (rgba_row, alpha_row) in rest_rgba
+                .chunks_exact_mut(row_bytes)
+                .zip(rest_alpha.chunks_exact(width))
+            {
+                let mut left = prev_first.wrapping_add(alpha_row[0]);
+                rgba_row[3] = left;
+                prev_first = left;
+                for (px, &d) in rgba_row[4..].chunks_exact_mut(4).zip(&alpha_row[1..]) {
+                    left = left.wrapping_add(d);
+                    px[3] = left;
+                }
             }
         }
         FilteringMethod::Vertical => {
-            if x == 0 && y == 0 {
-                0
-            } else if y == 0 {
-                let index = y * width + x - 1;
-                image_slice[index * 4 + 3]
-            } else {
-                let index = (y - 1) * width + x;
-                image_slice[index * 4 + 3]
+            let mut prev_rgba: &[u8] = first_rgba;
+            for (rgba_row, alpha_row) in rest_rgba
+                .chunks_exact_mut(row_bytes)
+                .zip(rest_alpha.chunks_exact(width))
+            {
+                for ((px, prev_px), &d) in rgba_row
+                    .chunks_exact_mut(4)
+                    .zip(prev_rgba.chunks_exact(4))
+                    .zip(alpha_row)
+                {
+                    px[3] = prev_px[3].wrapping_add(d);
+                }
+                prev_rgba = rgba_row;
             }
         }
         FilteringMethod::Gradient => {
-            let (left, top, top_left) = match (x, y) {
-                (0, 0) => (0, 0, 0),
-                (0, y) => {
-                    let above_index = (y - 1) * width + x;
-                    let val = image_slice[above_index * 4 + 3];
-                    (val, val, val)
+            let mut prev_rgba: &[u8] = first_rgba;
+            for (rgba_row, alpha_row) in rest_rgba
+                .chunks_exact_mut(row_bytes)
+                .zip(rest_alpha.chunks_exact(width))
+            {
+                let mut top_left = prev_rgba[3];
+                let mut left = top_left.wrapping_add(alpha_row[0]);
+                rgba_row[3] = left;
+                for ((px, prev_px), &d) in rgba_row[4..]
+                    .chunks_exact_mut(4)
+                    .zip(prev_rgba[4..].chunks_exact(4))
+                    .zip(&alpha_row[1..])
+                {
+                    let top = prev_px[3];
+                    let pred = (i16::from(left) + i16::from(top) - i16::from(top_left))
+                        .clamp(0, 255) as u8;
+                    left = pred.wrapping_add(d);
+                    px[3] = left;
+                    top_left = top;
                 }
-                (x, 0) => {
-                    let before_index = y * width + x - 1;
-                    let val = image_slice[before_index * 4 + 3];
-                    (val, val, val)
-                }
-                (x, y) => {
-                    let left_index = y * width + x - 1;
-                    let left = image_slice[left_index * 4 + 3];
-                    let top_index = (y - 1) * width + x;
-                    let top = image_slice[top_index * 4 + 3];
-                    let top_left_index = (y - 1) * width + x - 1;
-                    let top_left = image_slice[top_left_index * 4 + 3];
-
-                    (left, top, top_left)
-                }
-            };
-
-            let combination = i16::from(left) + i16::from(top) - i16::from(top_left);
-            i16::clamp(combination, 0, 255).try_into().unwrap()
+                prev_rgba = rgba_row;
+            }
         }
     }
 }
@@ -415,5 +443,75 @@ mod tests {
         // Pixels outside both rectangles should be untouched.
         let pixel = &canvas[7 * 4..7 * 4 + 4];
         assert_eq!(pixel, [0xAA, 0xAA, 0xAA, 0xAA], "untouched pixel modified");
+    }
+
+    fn apply_alpha_reference(rgba: &mut [u8], width: usize, height: usize, chunk: &AlphaChunk) {
+        for y in 0..height {
+            for x in 0..width {
+                let at = |cx: usize, cy: usize| rgba[(cy * width + cx) * 4 + 3];
+                let pred = match chunk.filtering_method {
+                    FilteringMethod::None => 0,
+                    FilteringMethod::Horizontal => match (x, y) {
+                        (0, 0) => 0,
+                        (0, y) => at(0, y - 1),
+                        (x, y) => at(x - 1, y),
+                    },
+                    FilteringMethod::Vertical => match (x, y) {
+                        (0, 0) => 0,
+                        (x, 0) => at(x - 1, 0),
+                        (x, y) => at(x, y - 1),
+                    },
+                    FilteringMethod::Gradient => {
+                        let (l, t, tl) = match (x, y) {
+                            (0, 0) => (0, 0, 0),
+                            (0, y) => (at(0, y - 1), at(0, y - 1), at(0, y - 1)),
+                            (x, 0) => (at(x - 1, 0), at(x - 1, 0), at(x - 1, 0)),
+                            (x, y) => (at(x - 1, y), at(x, y - 1), at(x - 1, y - 1)),
+                        };
+                        (i16::from(l) + i16::from(t) - i16::from(tl)).clamp(0, 255) as u8
+                    }
+                };
+                let idx = y * width + x;
+                rgba[idx * 4 + 3] = pred.wrapping_add(chunk.data[idx]);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_alpha_channel_matches_per_pixel_reference() {
+        for &(w, h) in &[
+            (0, 0),
+            (0, 3),
+            (3, 0),
+            (1, 1),
+            (1, 7),
+            (7, 1),
+            (2, 2),
+            (13, 11),
+        ] {
+            let n = w * h;
+            let data: Vec<u8> = (0..n)
+                .map(|i: usize| ((i.wrapping_mul(173).wrapping_add(i >> 2) ^ 0xA5) & 0xFF) as u8)
+                .collect();
+            let base: Vec<u8> = (0..n * 4)
+                .map(|i: usize| ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8)
+                .collect();
+            for filtering_method in [
+                FilteringMethod::None,
+                FilteringMethod::Horizontal,
+                FilteringMethod::Vertical,
+                FilteringMethod::Gradient,
+            ] {
+                let chunk = AlphaChunk {
+                    _preprocessing: false,
+                    filtering_method,
+                    data: data.clone(),
+                };
+                let (mut got, mut want) = (base.clone(), base.clone());
+                apply_alpha_channel(&mut got, w, h, &chunk);
+                apply_alpha_reference(&mut want, w, h, &chunk);
+                assert_eq!(got, want, "{filtering_method:?} {w}x{h}");
+            }
+        }
     }
 }
