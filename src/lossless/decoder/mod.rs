@@ -362,7 +362,17 @@ impl<R: BufRead> LosslessDecoder<R> {
                 if one_symbol >= alphabet_size {
                     return Err(DecodingError::BitStreamError);
                 }
-                Ok(HuffmanTree::build_two_node(zero_symbol, one_symbol))
+                // RFC 9649 §3.7.2.1.1 sets code_lengths[s0] = 1 and code_lengths[s1] = 1:
+                // canonical ordering assigns bit 0 to the smaller symbol, and duplicate
+                // symbols collapse to a single 0-bit symbol.
+                if zero_symbol == one_symbol {
+                    Ok(HuffmanTree::build_single_node(zero_symbol))
+                } else {
+                    Ok(HuffmanTree::build_two_node(
+                        zero_symbol.min(one_symbol),
+                        zero_symbol.max(one_symbol),
+                    ))
+                }
             }
         } else {
             let mut code_length_code_lengths = vec![0; CODE_LENGTH_CODES];
@@ -800,5 +810,34 @@ mod test {
         assert_eq!(bit_reader.read_bits::<u8>(3).unwrap(), 2); //010
         assert_eq!(bit_reader.read_bits::<u8>(5).unwrap(), 13); //01101
         assert!(bit_reader.read_bits::<u8>(4).is_err()); //error
+    }
+
+    #[test]
+    fn simple_two_symbol_prefix_code_uses_canonical_order_and_deduplicates() {
+        use std::io::Cursor;
+
+        // 2x1 lossless WebP with 2-symbol simple green code [204, 51] (larger listed first)
+        // and pixel bits 0, 1: canonical order assigns bit 0 to 51 and bit 1 to 204.
+        let larger_first: [u8; 32] = [
+            0x52, 0x49, 0x46, 0x46, 0x18, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x4c, 0x0b, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x10, 0x38, 0xf3, 0x4c,
+            0x44, 0xff, 0x43, 0x00,
+        ];
+        let mut dec = crate::WebPDecoder::new(Cursor::new(&larger_first)).unwrap();
+        let mut buf = vec![0u8; dec.output_buffer_size().unwrap()];
+        dec.read_image(&mut buf).unwrap();
+        assert_eq!(buf, [0, 51, 0, 255, 0, 204, 0, 255]);
+
+        // 2x1 lossless WebP with duplicate 2-symbol simple green code [51, 51] and red [10, 200]:
+        // green collapses to a 0-bit single-symbol tree, so bits 0, 1 decode red as 10 then 200.
+        let duplicate_symbols: [u8; 34] = [
+            0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x4c, 0x0d, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x00, 0xf8, 0xcc, 0xcc,
+            0x15, 0x90, 0xa3, 0xff, 0x21, 0x00,
+        ];
+        let mut dec = crate::WebPDecoder::new(Cursor::new(&duplicate_symbols)).unwrap();
+        let mut buf = vec![0u8; dec.output_buffer_size().unwrap()];
+        dec.read_image(&mut buf).unwrap();
+        assert_eq!(buf, [10, 51, 0, 200, 51, 0]);
     }
 }
