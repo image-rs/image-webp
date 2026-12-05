@@ -53,9 +53,15 @@ struct State {
 }
 
 #[cfg_attr(test, derive(Debug))]
-struct FastDecoder<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct FastReader<'a> {
     chunks: &'a [[u8; 4]],
-    uncommitted_state: State,
+    state: State,
+}
+
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct FastDecoder<'a> {
+    reader: FastReader<'a>,
     save_state: &'a mut State,
 }
 
@@ -177,16 +183,6 @@ impl ArithmeticDecoder {
 
     // Do not inline this because inlining seems to worsen performance.
     #[inline(never)]
-    pub(crate) fn read_sign(&mut self) -> BitResult<bool> {
-        if let Some(b) = self.fast().read_sign() {
-            return BitResult::ok(b);
-        }
-
-        self.cold_read_flag()
-    }
-
-    // Do not inline this because inlining seems to worsen performance.
-    #[inline(never)]
     pub(crate) fn read_literal(&mut self, n: u8) -> BitResult<u8> {
         if let Some(v) = self.fast().read_literal(n) {
             return BitResult::ok(v);
@@ -233,15 +229,18 @@ impl ArithmeticDecoder {
     // of bits are somewhere other than in the last four bytes. Therefore we
     // can pretend the buffer has infinite size. After we are done reading,
     // we check if we actually read past the end of `self.chunks`.
-    // If so, we backtrack (or rather we discard `uncommitted_state`)
+    // If so, we backtrack (or rather we discard `self.reader.state`)
     // and try again with the slow approach. This might result in doing double
     // work for those last few bytes -- in fact we even keep retrying the fast
     // method to save an if-statement --, but more than make up for that by
     // speeding up reading from the other thousands or millions of bytes.
-    fn fast(&mut self) -> FastDecoder<'_> {
+    #[inline(always)]
+    pub(crate) fn fast(&mut self) -> FastDecoder<'_> {
         FastDecoder {
-            chunks: &self.chunks,
-            uncommitted_state: self.state,
+            reader: FastReader {
+                chunks: &self.chunks,
+                state: self.state,
+            },
             save_state: &mut self.state,
         }
     }
@@ -275,7 +274,7 @@ impl ArithmeticDecoder {
         self.final_bytes_remaining == Self::FINAL_BYTES_REMAINING_EOF
     }
 
-    fn cold_read_bit(&mut self, probability: u8) -> BitResult<bool> {
+    pub(crate) fn cold_read_bit(&mut self, probability: u8) -> BitResult<bool> {
         if self.state.bit_count < 0 {
             if let Some(chunk) = self.chunks.get(self.state.chunk_index).copied() {
                 let v = u32::from_be_bytes(chunk);
@@ -327,7 +326,7 @@ impl ArithmeticDecoder {
 
     #[cold]
     #[inline(never)]
-    fn cold_read_flag(&mut self) -> BitResult<bool> {
+    pub(crate) fn cold_read_flag(&mut self) -> BitResult<bool> {
         self.cold_read_bit(128)
     }
 
@@ -387,12 +386,13 @@ impl ArithmeticDecoder {
     }
 }
 
-impl FastDecoder<'_> {
+impl<'a> FastDecoder<'a> {
+    #[inline(always)]
     fn commit_if_valid<T>(self, value_if_not_past_eof: T) -> Option<T> {
-        // If `chunk_index > self.chunks.len()`, it means we used zeroes
-        // instead of an actual chunk and `value_if_not_past_eof` is nonsense.
-        if self.uncommitted_state.chunk_index <= self.chunks.len() {
-            *self.save_state = self.uncommitted_state;
+        // If `chunk_index > chunks.len()`, we filled zeroes past the partition end or hit
+        // a corrupt overflow state, so roll back and let the cold path handle EOF/errors.
+        if self.reader.state.chunk_index <= self.reader.chunks.len() {
+            *self.save_state = self.reader.state;
             Some(value_if_not_past_eof)
         } else {
             None
@@ -400,33 +400,28 @@ impl FastDecoder<'_> {
     }
 
     fn read_bool(mut self, probability: u8) -> Option<bool> {
-        let bit = self.fast_read_bit(probability);
+        let bit = self.reader.fast_read_bit(probability);
         self.commit_if_valid(bit)
     }
 
     fn read_flag(mut self) -> Option<bool> {
-        let value = self.fast_read_flag();
-        self.commit_if_valid(value)
-    }
-
-    fn read_sign(mut self) -> Option<bool> {
-        let value = self.fast_read_sign();
+        let value = self.reader.fast_read_flag();
         self.commit_if_valid(value)
     }
 
     fn read_literal(mut self, n: u8) -> Option<u8> {
-        let value = self.fast_read_literal(n);
+        let value = self.reader.fast_read_literal(n);
         self.commit_if_valid(value)
     }
 
     fn read_optional_signed_value(mut self, n: u8) -> Option<i32> {
-        let flag = self.fast_read_flag();
+        let flag = self.reader.fast_read_flag();
         if !flag {
             // We should not read further bits if the flag is not set.
             return self.commit_if_valid(0);
         }
-        let magnitude = self.fast_read_literal(n);
-        let sign = self.fast_read_flag();
+        let magnitude = self.reader.fast_read_literal(n);
+        let sign = self.reader.fast_read_flag();
         let value = if sign {
             -i32::from(magnitude)
         } else {
@@ -436,37 +431,70 @@ impl FastDecoder<'_> {
     }
 
     fn read_with_tree(mut self, tree: &[TreeNode], first_node: TreeNode) -> Option<i8> {
-        let value = self.fast_read_with_tree(tree, first_node);
+        let value = self.reader.fast_read_with_tree(tree, first_node);
         self.commit_if_valid(value)
     }
 
-    fn fast_read_bit(&mut self, probability: u8) -> bool {
+    #[inline(always)]
+    pub(crate) fn reader(&self) -> FastReader<'a> {
+        self.reader
+    }
+
+    #[inline(always)]
+    pub(crate) fn commit_reader<T>(
+        mut self,
+        reader: FastReader<'a>,
+        value_if_not_past_eof: T,
+    ) -> Option<T> {
+        self.reader = reader;
+        self.commit_if_valid(value_if_not_past_eof)
+    }
+}
+
+impl FastReader<'_> {
+    #[inline(always)]
+    fn refill_chunk(&mut self) {
+        // On valid streams with `bit_count < 24`, `value < range << bit_count < 2^31`, so
+        // shifting left by 32 is lossless. If corrupt input left bits in `value >> 32` while
+        // `bit_count >= 0`, poison `chunk_index` past EOF so `commit_if_valid` rolls back to
+        // `cold_read_bit` for exact error parity.
+        if self.state.bit_count >= 0 && (self.state.value >> 32) != 0 {
+            self.state.chunk_index = self.state.chunk_index.max(self.chunks.len() + 1);
+        }
+        let chunk = self
+            .chunks
+            .get(self.state.chunk_index)
+            .copied()
+            .unwrap_or_default();
+        self.state.chunk_index += 1;
+        self.state.value = (self.state.value << 32) | u64::from(u32::from_be_bytes(chunk));
+        self.state.bit_count += 32;
+    }
+
+    /// Refills 32 bits whenever `bit_count < 24`, guaranteeing `bit_count in 24..=55` so up to
+    /// three `fast_read_bit_no_refill` calls plus a `fast_read_sign_no_refill` (at most 22 bits)
+    /// execute without per-bit refill checks.
+    #[inline(always)]
+    pub(crate) fn ensure_bits_24(&mut self) {
+        if self.state.bit_count < 24 {
+            self.refill_chunk();
+        }
+        debug_assert!((24..=55).contains(&self.state.bit_count));
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_read_bit_no_refill(&mut self, probability: u8) -> bool {
         let State {
-            mut chunk_index,
+            chunk_index,
             mut value,
             mut range,
             mut bit_count,
-        } = self.uncommitted_state;
+        } = self.state;
 
-        if bit_count < 0 {
-            let chunk = self.chunks.get(chunk_index).copied();
-            // We ignore invalid data inside the `fast_` functions,
-            // but we increase `chunk_index` below, so we can check
-            // whether we read invalid data in `commit_if_valid`.
-            let chunk = chunk.unwrap_or_default();
-
-            let v = u32::from_be_bytes(chunk);
-            chunk_index += 1;
-            value <<= 32;
-            value |= u64::from(v);
-            bit_count += 32;
-        }
-        debug_assert!(bit_count >= 0);
-
+        debug_assert!((0..=56).contains(&bit_count));
         debug_assert!((128..=255).contains(&range));
-        let probability = u32::from(probability);
-        let split = 1 + (((range - 1) * probability) >> 8);
-        let bigsplit = u64::from(split) << bit_count;
+        let split = 1 + (((range - 1) * u32::from(probability)) >> 8);
+        let bigsplit = u64::from(split) << (bit_count as u32);
 
         let retval = if let Some(new_value) = value.checked_sub(bigsplit) {
             range -= split;
@@ -477,18 +505,13 @@ impl FastDecoder<'_> {
             false
         };
 
-        // Compute shift required to satisfy `range >= 128`.
-        // Apply that shift to `range` and `self.bitcount`.
-        //
-        // Subtract 24 because we only care about leading zeros in the
-        // lowest byte of `range` which is a `u32`.
         debug_assert!((1..=254).contains(&range));
-        let shift = range.leading_zeros().saturating_sub(24);
+        let shift = range.leading_zeros().wrapping_sub(24);
         range <<= shift;
         bit_count -= shift as i32;
 
         debug_assert!((128..=254).contains(&range));
-        self.uncommitted_state = State {
+        self.state = State {
             chunk_index,
             value,
             range,
@@ -497,33 +520,31 @@ impl FastDecoder<'_> {
         retval
     }
 
-    fn fast_read_flag(&mut self) -> bool {
+    #[inline(always)]
+    pub(crate) fn fast_read_bit(&mut self, probability: u8) -> bool {
+        if self.state.bit_count < 0 {
+            self.refill_chunk();
+        }
+        self.fast_read_bit_no_refill(probability)
+    }
+
+    /// Reads an equiprobable bit (`probability = 128`). When `ALLOW_RANGE_255` is false (after at
+    /// least one prior symbol), `range` lies in `64..=127` after splitting so renormalization is
+    /// always a fixed shift of 1.
+    #[inline(always)]
+    fn fast_read_half<const ALLOW_RANGE_255: bool>(&mut self) -> bool {
         let State {
-            mut chunk_index,
+            chunk_index,
             mut value,
             mut range,
             mut bit_count,
-        } = self.uncommitted_state;
+        } = self.state;
 
-        if bit_count < 0 {
-            let chunk = self.chunks.get(chunk_index).copied();
-            // We ignore invalid data inside the `fast_` functions,
-            // but we increase `chunk_index` below, so we can check
-            // whether we read invalid data in `commit_if_valid`.
-            let chunk = chunk.unwrap_or_default();
-
-            let v = u32::from_be_bytes(chunk);
-            chunk_index += 1;
-            value <<= 32;
-            value |= u64::from(v);
-            bit_count += 32;
-        }
-        debug_assert!(bit_count >= 0);
-
-        debug_assert!((128..=255).contains(&range));
+        debug_assert!((0..=56).contains(&bit_count));
+        debug_assert!((128..=if ALLOW_RANGE_255 { 255 } else { 254 }).contains(&range));
         let half_range = range / 2;
         let split = range - half_range;
-        let bigsplit = u64::from(split) << bit_count;
+        let bigsplit = u64::from(split) << (bit_count as u32);
 
         let retval = if let Some(new_value) = value.checked_sub(bigsplit) {
             range = half_range;
@@ -534,16 +555,16 @@ impl FastDecoder<'_> {
             false
         };
 
-        // Compute shift required to satisfy `range >= 128`.
-        // A `range` of 64..127 requires a shift of 1. No shift if `range` is 128.
-        // Apply that shift to `range` and `self.bitcount`.
-        debug_assert!((64..=128).contains(&range));
-        let shift = if range == 0x80 { 0 } else { 1 };
+        let shift = if ALLOW_RANGE_255 && range == 0x80 {
+            0u32
+        } else {
+            1u32
+        };
         range <<= shift;
-        bit_count -= shift;
+        bit_count -= shift as i32;
 
         debug_assert!((128..=254).contains(&range));
-        self.uncommitted_state = State {
+        self.state = State {
             chunk_index,
             value,
             range,
@@ -552,59 +573,25 @@ impl FastDecoder<'_> {
         retval
     }
 
-    fn fast_read_sign(&mut self) -> bool {
-        let State {
-            mut chunk_index,
-            mut value,
-            mut range,
-            mut bit_count,
-        } = self.uncommitted_state;
+    #[inline(always)]
+    pub(crate) fn fast_read_sign_no_refill(&mut self) -> bool {
+        self.fast_read_half::<false>()
+    }
 
-        if bit_count < 0 {
-            let chunk = self.chunks.get(chunk_index).copied();
-            // We ignore invalid data inside the `fast_` functions,
-            // but we increase `chunk_index` below, so we can check
-            // whether we read invalid data in `commit_if_valid`.
-            let chunk = chunk.unwrap_or_default();
-
-            let v = u32::from_be_bytes(chunk);
-            chunk_index += 1;
-            value <<= 32;
-            value |= u64::from(v);
-            bit_count += 32;
+    #[inline(always)]
+    pub(crate) fn fast_read_sign(&mut self) -> bool {
+        if self.state.bit_count < 0 {
+            self.refill_chunk();
         }
+        self.fast_read_half::<false>()
+    }
 
-        // Range is only 255 at the start of decoding. After reading any symbol, it is guaranteed
-        // to be at most 254. Sign bits are never the first symbol in a bit stream.
-        debug_assert!((128..=254).contains(&range));
-        let half_range = range / 2;
-        let split = range - half_range;
-        let bigsplit = u64::from(split) << bit_count;
-
-        let retval = if let Some(new_value) = value.checked_sub(bigsplit) {
-            range = half_range;
-            value = new_value;
-            true
-        } else {
-            range = split;
-            false
-        };
-
-        // Compute shift required to satisfy `range >= 128`.
-        // Since `range` lies in 64..127 it always requires a shift of 1.
-        // Apply that shift to `range` and `self.bitcount`.
-        debug_assert!((64..=127).contains(&range));
-        range <<= 1;
-        bit_count -= 1;
-
-        debug_assert!((128..=254).contains(&range));
-        self.uncommitted_state = State {
-            chunk_index,
-            value,
-            range,
-            bit_count,
-        };
-        retval
+    #[inline(always)]
+    fn fast_read_flag(&mut self) -> bool {
+        if self.state.bit_count < 0 {
+            self.refill_chunk();
+        }
+        self.fast_read_half::<true>()
     }
 
     fn fast_read_literal(&mut self, n: u8) -> u8 {

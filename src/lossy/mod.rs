@@ -89,25 +89,14 @@ const KEYFRAME_BPRED_MODE_NODES: [[[TreeNode; 9]; 10]; 10] = {
 const KEYFRAME_UV_MODE_NODES: [TreeNode; 3] =
     tree_nodes_from(KEYFRAME_UV_MODE_TREE, KEYFRAME_UV_MODE_PROBS);
 
-type TokenProbTreeNodes = [[[[TreeNode; NUM_DCT_TOKENS - 1]; 3]; 8]; 4];
-
-const COEFF_PROB_NODES: TokenProbTreeNodes = {
-    let mut output = [[[[TreeNode::UNINIT; 11]; 3]; 8]; 4];
-    let mut i = 0;
-    while i < output.len() {
-        let mut j = 0;
-        while j < output[i].len() {
-            let mut k = 0;
-            while k < output[i][j].len() {
-                output[i][j][k] = tree_nodes_from(DCT_TOKEN_TREE, COEFF_PROBS[i][j][k]);
-                k += 1;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    output
-};
+const PROB_DCT_CAT_SLICES: [&[Prob]; 6] = [
+    &[159],
+    &[165, 145],
+    &[173, 148, 140],
+    &[176, 155, 140, 135],
+    &[180, 157, 141, 134, 130],
+    &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129],
+];
 
 #[derive(Default, Clone, Copy)]
 struct MacroBlock {
@@ -271,7 +260,7 @@ pub struct Vp8Decoder<R> {
     num_partitions: u8,
 
     segment_tree_nodes: [TreeNode; 3],
-    token_probs: Box<TokenProbTreeNodes>,
+    token_probs: Box<TokenProbTables>,
 
     // Section 9.11
     prob_skip_false: Option<Prob>,
@@ -330,7 +319,7 @@ impl<R: Read> Vp8Decoder<R> {
             num_partitions: 1,
 
             segment_tree_nodes: SEGMENT_TREE_NODE_DEFAULTS,
-            token_probs: Box::new(COEFF_PROB_NODES),
+            token_probs: Box::new(COEFF_PROBS),
 
             // Section 9.11
             prob_skip_false: None,
@@ -357,7 +346,7 @@ impl<R: Read> Vp8Decoder<R> {
                     for (t, prob) in ks.iter().enumerate().take(NUM_DCT_TOKENS - 1) {
                         if self.b.read_bool(*prob).or_accumulate(&mut res) {
                             let v = self.b.read_literal(8).or_accumulate(&mut res);
-                            self.token_probs[i][j][k][t].prob = v;
+                            self.token_probs[i][j][k][t] = v;
                         }
                     }
                 }
@@ -782,89 +771,155 @@ impl<R: Read> Vp8Decoder<R> {
         }
     }
 
+    // Unrolls the fixed RFC 6386 DCT token tree directly on the 11 probabilities inside a single
+    // `FastDecoder` transaction with batched 24-bit refills, rolling back to `read_coefficients_cold`
+    // near partition EOF or on corrupt overflow.
     fn read_coefficients(
         &mut self,
         block: &mut [i32; 16],
         p: usize,
         plane: Plane,
-        complexity: usize,
+        initial_complexity: usize,
         dcq: i16,
         acq: i16,
     ) -> Result<bool, DecodingError> {
-        // perform bounds checks once up front,
-        // so that the compiler doesn't have to insert them in the hot loop below
-        assert!(complexity <= 2);
+        assert!(initial_complexity <= 2);
 
-        let first_coeff = if plane == Plane::YCoeff1 {
-            1usize
-        } else {
-            0usize
-        };
+        let first = usize::from(plane == Plane::YCoeff1);
         let probs = &self.token_probs[plane as usize];
         let decoder = &mut self.partitions[p];
-
-        let mut res = decoder.start_accumulated_result();
-
-        let mut complexity = complexity;
+        let fast = decoder.fast();
+        let mut reader = fast.reader();
+        let mut complexity = initial_complexity;
         let mut has_coefficients = false;
-        let mut skip = false;
 
-        for i in first_coeff..16usize {
-            let band = COEFF_BANDS[i] as usize;
-            let tree = &probs[band][complexity];
+        // Read the first (EOB) bit with `fast_read_bit`, which refills only when `bit_count < 0`,
+        // so empty blocks near the end of a token partition commit instead of rolling back cold.
+        if reader.fast_read_bit(probs[COEFF_BANDS[first] as usize][complexity][0]) {
+            let mut skip = true;
+            for i in first..16usize {
+                let p = &probs[COEFF_BANDS[i] as usize][complexity];
 
-            let token = decoder
-                .read_with_tree_with_first_node(tree, tree[skip as usize])
-                .or_accumulate(&mut res);
-
-            let mut abs_value = i32::from(match token {
-                DCT_EOB => break,
-
-                DCT_0 => {
+                reader.ensure_bits_24();
+                if !skip && !reader.fast_read_bit_no_refill(p[0]) {
+                    break;
+                }
+                if !reader.fast_read_bit_no_refill(p[1]) {
                     skip = true;
                     has_coefficients = true;
                     complexity = 0;
                     continue;
                 }
 
-                literal @ DCT_1..=DCT_4 => i16::from(literal),
-
-                category @ DCT_CAT1..=DCT_CAT6 => {
-                    let probs = PROB_DCT_CAT[(category - DCT_CAT1) as usize];
-
-                    let mut extra = 0i16;
-
-                    for t in probs.iter().copied() {
-                        if t == 0 {
-                            break;
-                        }
-                        let b = decoder.read_bool(t).or_accumulate(&mut res);
-                        extra = extra + extra + i16::from(b);
+                let mut abs_value: i32;
+                if !reader.fast_read_bit_no_refill(p[2]) {
+                    abs_value = 1;
+                    complexity = 1;
+                    if reader.fast_read_sign_no_refill() {
+                        abs_value = -1;
                     }
-
-                    i16::from(DCT_CAT_BASE[(category - DCT_CAT1) as usize]) + extra
+                } else {
+                    complexity = 2;
+                    reader.ensure_bits_24();
+                    if !reader.fast_read_bit_no_refill(p[3]) {
+                        if !reader.fast_read_bit_no_refill(p[4]) {
+                            abs_value = 2;
+                        } else {
+                            abs_value = 3 + i32::from(reader.fast_read_bit_no_refill(p[5]));
+                        }
+                        if reader.fast_read_sign_no_refill() {
+                            abs_value = -abs_value;
+                        }
+                    } else {
+                        let cat = if !reader.fast_read_bit_no_refill(p[6]) {
+                            usize::from(reader.fast_read_bit_no_refill(p[7]))
+                        } else if !reader.fast_read_bit(p[8]) {
+                            2 + usize::from(reader.fast_read_bit(p[9]))
+                        } else {
+                            4 + usize::from(reader.fast_read_bit(p[10]))
+                        };
+                        let mut extra = 0i32;
+                        for &t in PROB_DCT_CAT_SLICES[cat] {
+                            extra = (extra << 1) | i32::from(reader.fast_read_bit(t));
+                        }
+                        abs_value = i32::from(DCT_CAT_BASE[cat]) + extra;
+                        if reader.fast_read_sign() {
+                            abs_value = -abs_value;
+                        }
+                    }
                 }
 
+                skip = false;
+                let zigzag = ZIGZAG[i] as usize;
+                block[zigzag] = abs_value * i32::from(if zigzag > 0 { acq } else { dcq });
+                has_coefficients = true;
+            }
+        }
+
+        if let Some(has_coefficients) = fast.commit_reader(reader, has_coefficients) {
+            return Ok(has_coefficients);
+        }
+
+        // Fast transaction reached the trailing bytes of the partition: roll back the
+        // coefficients written here (preserving block[0] when plane == YCoeff1) and replay cold.
+        block[first..16].fill(0);
+        Self::read_coefficients_cold(decoder, probs, block, first, initial_complexity, dcq, acq)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_coefficients_cold(
+        decoder: &mut ArithmeticDecoder,
+        probs: &[[[Prob; NUM_DCT_TOKENS - 1]; 3]; 8],
+        block: &mut [i32; 16],
+        first: usize,
+        mut complexity: usize,
+        dcq: i16,
+        acq: i16,
+    ) -> Result<bool, DecodingError> {
+        let mut res = decoder.start_accumulated_result();
+        let mut has_coefficients = false;
+        let mut skip = false;
+
+        for i in first..16usize {
+            let p = &probs[COEFF_BANDS[i] as usize][complexity];
+            let mut idx = if skip { 2usize } else { 0usize };
+            let token = loop {
+                let b = decoder.cold_read_bit(p[idx >> 1]).or_accumulate(&mut res);
+                let branch = DCT_TOKEN_TREE[idx + usize::from(b)];
+                if branch <= 0 {
+                    break -branch;
+                }
+                idx = branch as usize;
+            };
+
+            let mut abs_value = i32::from(match token {
+                DCT_EOB => break,
+                DCT_0 => {
+                    skip = true;
+                    has_coefficients = true;
+                    complexity = 0;
+                    continue;
+                }
+                literal @ DCT_1..=DCT_4 => i16::from(literal),
+                category @ DCT_CAT1..=DCT_CAT6 => {
+                    let mut extra = 0i16;
+                    for &t in PROB_DCT_CAT_SLICES[(category - DCT_CAT1) as usize] {
+                        let b = decoder.cold_read_bit(t).or_accumulate(&mut res);
+                        extra = (extra << 1) | i16::from(b);
+                    }
+                    i16::from(DCT_CAT_BASE[(category - DCT_CAT1) as usize]) + extra
+                }
                 c => panic!("unknown token: {c}"),
             });
 
             skip = false;
-
-            complexity = if abs_value == 0 {
-                0
-            } else if abs_value == 1 {
-                1
-            } else {
-                2
-            };
-
-            if decoder.read_sign().or_accumulate(&mut res) {
+            complexity = if abs_value == 1 { 1 } else { 2 };
+            if decoder.cold_read_flag().or_accumulate(&mut res) {
                 abs_value = -abs_value;
             }
-
             let zigzag = ZIGZAG[i] as usize;
             block[zigzag] = abs_value * i32::from(if zigzag > 0 { acq } else { dcq });
-
             has_coefficients = true;
         }
 
@@ -1318,5 +1373,90 @@ fn set_chroma_border(
         .zip(&chroma_block[8 * stride + 1..][..8])
     {
         *top = w;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_chunks(len: usize, case: usize, state: &mut u64) -> Vec<[u8; 4]> {
+        let bytes: Vec<u8> = match case {
+            0 => vec![0xFF; len],
+            1 => vec![0x00; len],
+            _ => (0..len)
+                .map(|_| {
+                    *state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (*state >> 33) as u8
+                })
+                .collect(),
+        };
+        bytes
+            .chunks(4)
+            .map(|c| {
+                let mut a = [0u8; 4];
+                a[..c.len()].copy_from_slice(c);
+                a
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vp8_fast_coefficients_match_cold() {
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let lengths = [2usize, 3, 4, 5, 7, 8, 12, 32, 64];
+        let planes = [Plane::YCoeff1, Plane::Y2, Plane::Chroma, Plane::YCoeff0];
+        for &len in &lengths {
+            for case in 0..8 {
+                let chunks = make_test_chunks(len, case, &mut state);
+                for (plane_idx, &plane) in planes.iter().enumerate() {
+                    let plane_probs = &COEFF_PROBS[plane_idx];
+                    let first = usize::from(plane == Plane::YCoeff1);
+                    let complexity = (case + plane_idx) % 3;
+                    let mut fast_vp8 = Vp8Decoder::new(&[][..]);
+                    let mut cold_dec = ArithmeticDecoder::new();
+                    let _ = fast_vp8.partitions[0].init(chunks.clone(), len);
+                    let _ = cold_dec.init(chunks.clone(), len);
+
+                    let mut fast_block = [0i32; 16];
+                    let mut cold_block = [0i32; 16];
+                    if first == 1 {
+                        fast_block[0] = 777;
+                        cold_block[0] = 777;
+                    }
+
+                    let r_fast =
+                        fast_vp8.read_coefficients(&mut fast_block, 0, plane, complexity, 17, 23);
+                    let r_cold = Vp8Decoder::<&[u8]>::read_coefficients_cold(
+                        &mut cold_dec,
+                        plane_probs,
+                        &mut cold_block,
+                        first,
+                        complexity,
+                        17,
+                        23,
+                    );
+                    assert_eq!(
+                        r_fast.is_ok(),
+                        r_cold.is_ok(),
+                        "len={len} case={case} plane={plane_idx}"
+                    );
+                    if let (Ok(hf), Ok(hc)) = (r_fast, r_cold) {
+                        assert_eq!(hf, hc);
+                        assert_eq!(fast_block, cold_block);
+                        let mut rf = fast_vp8.partitions[0].start_accumulated_result();
+                        let mut rc = cold_dec.start_accumulated_result();
+                        let bf = fast_vp8.partitions[0].read_bool(128).or_accumulate(&mut rf);
+                        let bc = cold_dec.read_bool(128).or_accumulate(&mut rc);
+                        assert_eq!(
+                            fast_vp8.partitions[0].check(rf, bf).ok(),
+                            cold_dec.check(rc, bc).ok()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
