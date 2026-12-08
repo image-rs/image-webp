@@ -767,7 +767,10 @@ mod tests {
             let mut actual = initial;
             apply_predictor_transform(&mut actual, width, height, size_bits, &[0, raw, 0, 0])
                 .unwrap();
-            assert_eq!(actual, expected, "raw predictor {raw} should match mode {exp}");
+            assert_eq!(
+                actual, expected,
+                "raw predictor {raw} should match mode {exp}"
+            );
         }
     }
 }
