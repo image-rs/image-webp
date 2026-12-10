@@ -581,6 +581,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                     .as_mut()
                     .ok_or(DecodingError::BitStreamError)?;
                 let color = color_cache.lookup((code - 280).into());
+                color_cache.insert(color);
                 data[index * 4..][..4].copy_from_slice(&color);
                 index += 1;
 
@@ -588,8 +589,9 @@ impl<R: BufRead> LosslessDecoder<R> {
                     if let Some((bits, code)) = tree[GREEN].peek_symbol(&self.bit_reader) {
                         if code >= 280 {
                             self.bit_reader.consume(bits)?;
-                            data[index * 4..][..4]
-                                .copy_from_slice(&color_cache.lookup((code - 280).into()));
+                            let color = color_cache.lookup((code - 280).into());
+                            color_cache.insert(color);
+                            data[index * 4..][..4].copy_from_slice(&color);
                             index += 1;
                         }
                     }
@@ -800,5 +802,55 @@ mod test {
         assert_eq!(bit_reader.read_bits::<u8>(3).unwrap(), 2); //010
         assert_eq!(bit_reader.read_bits::<u8>(5).unwrap(), 13); //01101
         assert!(bit_reader.read_bits::<u8>(4).is_err()); //error
+    }
+
+    #[test]
+    fn color_cache_hit_inserts_into_cache() {
+        // With 2-bit color cache, [0x11, 3, 0x33, 0xff] and [0, 0, 0, 0] both hash to slot 0.
+        // Looking up unpopulated slot 1 yields [0, 0, 0, 0] and must overwrite slot 0.
+        let cases: &[(&[u8], &[u8])] = &[
+            // 3x1 RGBA: literal (slot 0), cache[1] (primary hit), cache[0]
+            (
+                &[
+                    0x52, 0x49, 0x46, 0x46, 0x20, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56,
+                    0x50, 0x38, 0x4c, 0x13, 0x00, 0x00, 0x00, 0x2f, 0x02, 0x00, 0x00, 0x10, 0x0a,
+                    0x01, 0x05, 0x1a, 0x93, 0xfe, 0xff, 0xaf, 0x46, 0x74, 0xa6, 0xff, 0xe1, 0x01,
+                    0x00,
+                ],
+                &[0x11, 3, 0x33, 0xff, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            // 4x1 RGBA: literal (slot 0), cache[0], cache[1] (peek_symbol hit), cache[0]
+            (
+                &[
+                    0x52, 0x49, 0x46, 0x46, 0x22, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56,
+                    0x50, 0x38, 0x4c, 0x15, 0x00, 0x00, 0x00, 0x2f, 0x03, 0x00, 0x00, 0x10, 0x0a,
+                    0x01, 0x05, 0x1a, 0x93, 0xfe, 0xff, 0xaf, 0x46, 0x74, 0xa6, 0xff, 0x61, 0x07,
+                    0x00, 0x00, 0x00,
+                ],
+                &[
+                    0x11, 3, 0x33, 0xff, 0x11, 3, 0x33, 0xff, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+            // 5x1 RGBA: literal (slot 0), cache[1], dist=1 copy (len 2), cache[0]
+            (
+                &[
+                    0x52, 0x49, 0x46, 0x46, 0x20, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56,
+                    0x50, 0x38, 0x4c, 0x14, 0x00, 0x00, 0x00, 0x2f, 0x04, 0x00, 0x00, 0x10, 0x0a,
+                    0x21, 0x01, 0x19, 0x0b, 0xfe, 0x8f, 0xf6, 0x82, 0x46, 0x74, 0xa6, 0xff, 0xc9,
+                    0x06,
+                ],
+                &[
+                    0x11, 3, 0x33, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+        ];
+
+        for &(webp, expected) in cases {
+            assert_eq!(&*webp::Decoder::new(webp).decode().unwrap(), expected);
+            let mut decoder = crate::WebPDecoder::new(Cursor::new(webp)).unwrap();
+            let mut out = vec![0; decoder.output_buffer_size().unwrap()];
+            decoder.read_image(&mut out).unwrap();
+            assert_eq!(out, expected);
+        }
     }
 }
