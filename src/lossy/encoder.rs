@@ -622,20 +622,6 @@ impl<W: Write> Vp8Encoder<W> {
             ColorType::La8 => convert_image_y::<2>(data, width, height),
         };
 
-        let bytes_per_pixel = match color {
-            ColorType::L8 => 1,
-            ColorType::La8 => 2,
-            ColorType::Rgb8 => 3,
-            ColorType::Rgba8 => 4,
-        };
-        assert_eq!(
-            (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel),
-            data.len() as u64,
-            "width/height doesn't match data length of {} for the color type {:?}",
-            data.len(),
-            color
-        );
-
         self.setup_encoding(lossy_quality, width, height, y_bytes, u_bytes, v_bytes);
 
         self.encode_compressed_frame_header();
@@ -751,9 +737,7 @@ impl<W: Write> Vp8Encoder<W> {
         self.token_probs = COEFF_PROBS;
 
         // choosing the quantization quality based on the quality passed in
-        if lossy_quality > 100 {
-            panic!("lossy quality must be between 0 and 100");
-        }
+        debug_assert!(lossy_quality <= 100);
 
         let quant_index: u8 = (127 - u16::from(lossy_quality) * 127 / 100) as u8;
         let quant_index_usize: usize = quant_index as usize;
@@ -824,7 +808,7 @@ impl<W: Write> Vp8Encoder<W> {
         mby: usize,
     ) -> [i32; 16 * 16] {
         let stride = LUMA_STRIDE;
-        let width = usize::from(self.macroblock_width * 16);
+        let width = usize::from(self.macroblock_width) * 16;
         let mut luma_blocks = [0i32; 16 * 16];
 
         for block_y in 0..4 {
@@ -990,7 +974,7 @@ impl<W: Write> Vp8Encoder<W> {
         let mut luma_blocks = [0i32; 16 * 16];
         let stride = 1usize + 16 + 4;
         let mbw = self.macroblock_width;
-        let width = usize::from(mbw * 16);
+        let width = usize::from(mbw) * 16;
 
         let mut y_with_border = create_border_luma(
             mbx,
@@ -1108,7 +1092,7 @@ impl<W: Write> Vp8Encoder<W> {
         let mut chroma_blocks = [0i32; 16 * 4];
         let stride = CHROMA_STRIDE;
 
-        let chroma_width = usize::from(self.macroblock_width * 8);
+        let chroma_width = usize::from(self.macroblock_width) * 8;
 
         for block_y in 0..2 {
             for block_x in 0..2 {
@@ -1279,16 +1263,26 @@ pub(crate) fn encode_frame_lossy<W: Write>(
     color: ColorType,
     lossy_quality: u8,
 ) -> Result<(), EncodingError> {
+    if width == 0 || width > 16383 || height == 0 || height > 16383 {
+        return Err(EncodingError::InvalidDimensions);
+    }
+    if lossy_quality > 100 {
+        return Err(EncodingError::InvalidQuality);
+    }
+    let bytes_per_pixel: u64 = match color {
+        ColorType::L8 => 1,
+        ColorType::La8 => 2,
+        ColorType::Rgb8 => 3,
+        ColorType::Rgba8 => 4,
+    };
+    let expected_len = u64::from(width) * u64::from(height) * bytes_per_pixel;
+    if data.len() as u64 != expected_len {
+        return Err(EncodingError::InvalidBufferSize);
+    }
+
     let mut vp8_encoder = Vp8Encoder::new(writer);
 
-    let width = width
-        .try_into()
-        .map_err(|_| EncodingError::InvalidDimensions)?;
-    let height = height
-        .try_into()
-        .map_err(|_| EncodingError::InvalidDimensions)?;
-
-    vp8_encoder.encode_image(data, color, width, height, lossy_quality)?;
+    vp8_encoder.encode_image(data, color, width as u16, height as u16, lossy_quality)?;
 
     Ok(())
 }
