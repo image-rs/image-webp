@@ -770,7 +770,7 @@ impl<W: Write> Vp8Encoder<W> {
             yac: AC_QUANT[quant_index_usize],
             y2dc: DC_QUANT[quant_index_usize] * 2,
             y2ac: ((i32::from(AC_QUANT[quant_index_usize]) * 155 / 100) as i16).max(8),
-            uvdc: DC_QUANT[quant_index_usize],
+            uvdc: DC_QUANT[quant_index_usize].min(132),
             uvac: AC_QUANT[quant_index_usize],
             ..Default::default()
         };
@@ -1291,4 +1291,65 @@ pub(crate) fn encode_frame_lossy<W: Write>(
     vp8_encoder.encode_image(data, color, width, height, lossy_quality)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uvdc_quantizer_clamped_to_132() {
+        for quality in 0..=100 {
+            let mut encoder = Vp8Encoder::new(Vec::new());
+            encoder.setup_encoding(
+                quality,
+                16,
+                16,
+                vec![128; 256],
+                vec![128; 64],
+                vec![128; 64],
+            );
+            assert!(
+                encoder.segments[0].uvdc <= 132,
+                "quality {quality}: uvdc {} exceeds RFC 6386 cap of 132",
+                encoder.segments[0].uvdc
+            );
+        }
+    }
+
+    #[test]
+    fn uvdc_clamp_matches_decoder_at_q0() {
+        // Alternating red and blue macroblocks at q=0 trigger large chroma DC residuals
+        // where encoder uvdc (157 unfixed vs 132 RFC 6386) diverges from decoder reconstruction.
+        let (w, h) = (64u32, 16u32);
+        let mut img = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 3) as usize;
+                let rgb = if (x / 16) % 2 == 0 {
+                    [255, 0, 0]
+                } else {
+                    [0, 0, 255]
+                };
+                img[idx..idx + 3].copy_from_slice(&rgb);
+            }
+        }
+        let mut encoded = Vec::new();
+        let mut encoder = crate::WebPEncoder::new(&mut encoded);
+        encoder.set_params(crate::EncoderParams {
+            use_lossy: true,
+            lossy_quality: 0,
+            ..Default::default()
+        });
+        encoder.encode(&img, w, h, ColorType::Rgb8).unwrap();
+
+        let decoded = webp::Decoder::new(&encoded).decode().unwrap();
+        let mse: f64 = img
+            .iter()
+            .zip(decoded.iter())
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            / img.len() as f64;
+        assert!(mse < 1000.0, "excessive chroma drift at q=0: MSE={mse:.1}");
+    }
 }
