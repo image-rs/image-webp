@@ -12,6 +12,20 @@ use super::Frame;
 use crate::ColorType;
 use crate::EncodingError;
 
+/// Maximum quantized coefficient magnitude per RFC 6386 §13.2 (Cat 6: 67..=2048).
+const MAX_COEFF: i32 = 2048;
+
+/// Maximum first-partition size representable in the 19-bit VP8 frame tag (RFC 6386 §9.1).
+const MAX_FIRST_PARTITION_SIZE: usize = (1 << 19) - 1;
+
+/// Maximum non-final token-partition size representable in its 24-bit header field (RFC 6386 §9.5).
+const MAX_TOKEN_PARTITION_SIZE: usize = (1 << 24) - 1;
+
+#[inline]
+fn quantize_coeff(value: i32, quant: i16) -> i32 {
+    (value / i32::from(quant)).clamp(-MAX_COEFF, MAX_COEFF)
+}
+
 // currently in decoder it actually stores this information on the macroblock but that's confusing
 // because it doesn't update the macroblock, just the complexity values as we decode
 // this is used as the complexity per 13.3 in the decoder
@@ -146,8 +160,12 @@ impl<W: Write> Vp8Encoder<W> {
     /// Writes the uncompressed part of the frame header (9.1)
     fn write_uncompressed_frame_header(
         &mut self,
-        partition_size: u32,
+        partition_size: usize,
     ) -> Result<(), EncodingError> {
+        if partition_size > MAX_FIRST_PARTITION_SIZE {
+            return Err(EncodingError::PartitionSizeOverflow);
+        }
+        let partition_size = partition_size as u32;
         let version = u32::from(self.frame.version);
         let for_display = if self.frame.for_display { 1 } else { 0 };
 
@@ -217,6 +235,9 @@ impl<W: Write> Vp8Encoder<W> {
         // write the sizes of the partitions if there's more than 1
         if partitions_bytes.len() > 1 {
             for partition in partitions_bytes[..partitions_bytes.len() - 1].iter() {
+                if partition.len() > MAX_TOKEN_PARTITION_SIZE {
+                    return Err(EncodingError::PartitionSizeOverflow);
+                }
                 self.writer
                     .write_u24::<LittleEndian>(partition.len() as u32)?;
                 self.writer.write_all(partition)?;
@@ -488,7 +509,7 @@ impl<W: Write> Vp8Encoder<W> {
         for i in first_coeff..16 {
             let zigzag_index = usize::from(ZIGZAG[i]);
             let quant = if zigzag_index > 0 { ac_quant } else { dc_quant };
-            zigzag_block[i] = block[zigzag_index] / i32::from(quant);
+            zigzag_block[i] = quantize_coeff(block[zigzag_index], quant);
         }
 
         // get index of last coefficient that isn't 0
@@ -689,7 +710,7 @@ impl<W: Write> Vp8Encoder<W> {
         let compressed_header_encoder = std::mem::take(&mut self.encoder);
         let compressed_header_bytes = compressed_header_encoder.flush_and_get_buffer();
 
-        self.write_uncompressed_frame_header(compressed_header_bytes.len() as u32)?;
+        self.write_uncompressed_frame_header(compressed_header_bytes.len())?;
 
         self.writer.write_all(&compressed_header_bytes)?;
 
@@ -870,7 +891,7 @@ impl<W: Write> Vp8Encoder<W> {
             } else {
                 segment.y2dc
             };
-            *value /= i32::from(quant);
+            *value = quantize_coeff(*value, quant);
         }
 
         // quantize the y blocks
@@ -879,7 +900,7 @@ impl<W: Write> Vp8Encoder<W> {
                 if index == 0 {
                     *y_value = 0;
                 } else {
-                    *y_value /= i32::from(segment.yac);
+                    *y_value = quantize_coeff(*y_value, segment.yac);
                 }
             }
         }
@@ -1045,7 +1066,7 @@ impl<W: Write> Vp8Encoder<W> {
                 // quantize and de-quantize the subblock
                 for (index, y_value) in current_subblock.iter_mut().enumerate() {
                     let quant = if index > 0 { segment.yac } else { segment.ydc };
-                    *y_value = (*y_value / i32::from(quant)) * i32::from(quant);
+                    *y_value = quantize_coeff(*y_value, quant) * i32::from(quant);
                 }
                 transform::idct4x4(&mut current_subblock);
                 add_residue(&mut y_with_border, &current_subblock, y0, x0, stride);
@@ -1153,7 +1174,7 @@ impl<W: Write> Vp8Encoder<W> {
                 } else {
                     segment.uvdc
                 };
-                *coeff = value / i32::from(quant);
+                *coeff = quantize_coeff(value, quant);
             }
         }
 
@@ -1291,4 +1312,105 @@ pub(crate) fn encode_frame_lossy<W: Write>(
     vp8_encoder.encode_image(data, color, width, height, lossy_quality)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::arithmetic_decoder::ArithmeticDecoder;
+    use super::super::COEFF_PROB_NODES;
+    use super::*;
+
+    fn decode_first_y2_coeff(bytes: &[u8]) -> i32 {
+        let mut buf = vec![[0u8; 4]; bytes.len().div_ceil(4)];
+        buf.as_mut_slice().as_flattened_mut()[..bytes.len()].copy_from_slice(bytes);
+        let mut decoder = ArithmeticDecoder::new();
+        decoder.init(buf, bytes.len()).unwrap();
+        let mut res = decoder.start_accumulated_result();
+
+        let tree = &COEFF_PROB_NODES[Plane::Y2 as usize][0][0];
+        let token = decoder.read_with_tree(tree).or_accumulate(&mut res);
+        assert_eq!(token, DCT_CAT6);
+
+        let mut extra = 0i32;
+        for &prob in &PROB_DCT_CAT[(DCT_CAT6 - DCT_CAT1) as usize] {
+            if prob == 0 {
+                break;
+            }
+            let b = decoder.read_bool(prob).or_accumulate(&mut res);
+            extra = (extra << 1) | i32::from(b);
+        }
+        let mut val = i32::from(DCT_CAT_BASE[(DCT_CAT6 - DCT_CAT1) as usize]) + extra;
+        if decoder.read_sign().or_accumulate(&mut res) {
+            val = -val;
+        }
+        decoder.check(res, val).unwrap()
+    }
+
+    #[test]
+    fn encode_coefficients_clamps_to_2048() {
+        // Boundary ±2048 is preserved per RFC 6386 §13.2; larger magnitudes clamp to ±2048.
+        for &(raw, expected) in &[
+            (16_384, 2048),
+            (-16_384, -2048),
+            (16_392, 2048),
+            (-16_392, -2048),
+            (20_000, 2048),
+            (-20_000, -2048),
+        ] {
+            let mut encoder = Vp8Encoder::new(Vec::new());
+            encoder.token_probs = COEFF_PROBS;
+            let mut block = [0i32; 16];
+            block[0] = raw;
+            assert!(encoder.encode_coefficients(&block, 0, Plane::Y2, 0, 8, 8));
+            let bytes = encoder.partitions.pop().unwrap().flush_and_get_buffer();
+            assert_eq!(decode_first_y2_coeff(&bytes), expected);
+        }
+
+        // Reconstruction quantization clamps identically to [-2048, 2048].
+        assert_eq!(quantize_coeff(16_384, 8), MAX_COEFF);
+        assert_eq!(quantize_coeff(20_000, 8), MAX_COEFF);
+        assert_eq!(quantize_coeff(-20_000, 8), -MAX_COEFF);
+        let segment = Segment {
+            ydc: 4,
+            yac: 4,
+            y2dc: 8,
+            y2ac: 8,
+            uvdc: 4,
+            uvac: 4,
+            ..Segment::default()
+        };
+        let mut encoder = Vp8Encoder::new(Vec::new());
+        let mut luma_blocks = [0i32; 16 * 16];
+        luma_blocks[1] = 20_000;
+        let luma_coeffs = encoder.get_luma_block_coeffs_16x16(luma_blocks, &segment);
+        assert_eq!(luma_coeffs.y_coeffs[1], MAX_COEFF);
+
+        encoder.segments[0] = segment;
+        let mut chroma_blocks = [0i32; 16 * 4];
+        chroma_blocks[0] = -20_000;
+        let chroma_coeffs = encoder.get_chroma_block_coeffs(chroma_blocks);
+        assert_eq!(chroma_coeffs[0], -MAX_COEFF);
+    }
+
+    #[test]
+    fn partition0_header_enforces_19bit_limit() {
+        // Maximum 19-bit partition-0 length (524,287) succeeds and round-trips in frame tag.
+        let mut ok_out = Vec::new();
+        let mut ok_encoder = Vp8Encoder::new(&mut ok_out);
+        ok_encoder
+            .write_uncompressed_frame_header(MAX_FIRST_PARTITION_SIZE)
+            .unwrap();
+        let decoded_size = u32::from_le_bytes([ok_out[0], ok_out[1], ok_out[2], 0]) >> 5;
+        assert_eq!(decoded_size as usize, MAX_FIRST_PARTITION_SIZE);
+
+        // 524,288 (1 << 19) and larger return PartitionSizeOverflow instead of panicking/truncating.
+        for &oversized in &[MAX_FIRST_PARTITION_SIZE + 1, usize::MAX] {
+            let mut err_out = Vec::new();
+            let mut err_encoder = Vp8Encoder::new(&mut err_out);
+            assert!(matches!(
+                err_encoder.write_uncompressed_frame_header(oversized),
+                Err(EncodingError::PartitionSizeOverflow)
+            ));
+        }
+    }
 }
