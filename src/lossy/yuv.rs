@@ -452,15 +452,16 @@ pub(crate) fn convert_image_y<const BPP: usize>(
     let luma_width = 16 * mb_width;
     let chroma_size = 8 * mb_width * 8 * mb_height;
     let mut y_bytes = vec![0u8; y_size];
-    let u_bytes = vec![127u8; chroma_size];
-    let v_bytes = vec![127u8; chroma_size];
+    let u_bytes = vec![128u8; chroma_size];
+    let v_bytes = vec![128u8; chroma_size];
 
     for (image_row, y_row) in image_data
         .chunks_exact(BPP * width)
         .zip(y_bytes.chunks_exact_mut(luma_width))
     {
         for (image_value, y_pixel) in image_row.chunks_exact(BPP).zip(y_row.iter_mut()) {
-            *y_pixel = image_value[0];
+            let luma = image_value[0];
+            *y_pixel = rgb_to_y(&[luma, luma, luma]);
         }
     }
 
@@ -578,5 +579,63 @@ mod tests {
         assert_eq!(yuv_to_r(y, v), 80);
         assert_eq!(yuv_to_g(y, u, v), 255);
         assert_eq!(yuv_to_b(y, u), 40);
+    }
+
+    #[test]
+    fn convert_image_y_matches_bt601_rgb_grayscale() {
+        let l8: Vec<u8> = (0..=255u8).collect();
+        let la8: Vec<u8> = l8.iter().flat_map(|&l| [l, 180u8]).collect();
+        let rgb8: Vec<u8> = l8.iter().flat_map(|&l| [l, l, l]).collect();
+
+        let expected = convert_image_yuv::<3>(&rgb8, 16, 16);
+        assert_eq!(convert_image_y::<1>(&l8, 16, 16), expected);
+        assert_eq!(convert_image_y::<2>(&la8, 16, 16), expected);
+        assert!(expected.1.iter().all(|&u| u == 128));
+        assert!(expected.2.iter().all(|&v| v == 128));
+    }
+
+    #[test]
+    fn lossy_l8_and_la8_roundtrip_accurate_and_neutral() {
+        // Test solid dark-gray (20) and near-white (240) plus semi-transparent La8.
+        // Without BT.601 studio-range scaling, 20 decodes to ~4 and 240 clips to 255;
+        // without U=V=128, gray pixels shift green.
+        for &luma in &[20u8, 128u8, 240u8] {
+            let l8 = vec![luma; 16 * 16];
+            let mut out = Vec::new();
+            let mut enc = crate::WebPEncoder::new(&mut out);
+            enc.set_params(crate::EncoderParams {
+                use_lossy: true,
+                lossy_quality: 95,
+                ..Default::default()
+            });
+            enc.encode(&l8, 16, 16, crate::ColorType::L8).unwrap();
+
+            let decoded = webp::Decoder::new(&out).decode().unwrap();
+            for px in decoded.chunks_exact(3) {
+                assert!(
+                    px[0].abs_diff(luma) <= 2 && px[0] == px[1] && px[1] == px[2],
+                    "L8 luma={luma} decoded as {px:?}"
+                );
+            }
+
+            let la8: Vec<u8> = (0..16 * 16).flat_map(|i| [luma, (i % 256) as u8]).collect();
+            let mut out_a = Vec::new();
+            let mut enc_a = crate::WebPEncoder::new(&mut out_a);
+            enc_a.set_params(crate::EncoderParams {
+                use_lossy: true,
+                lossy_quality: 95,
+                ..Default::default()
+            });
+            enc_a.encode(&la8, 16, 16, crate::ColorType::La8).unwrap();
+
+            let decoded_a = webp::Decoder::new(&out_a).decode().unwrap();
+            for (i, px) in decoded_a.chunks_exact(4).enumerate() {
+                assert!(
+                    px[0].abs_diff(luma) <= 2 && px[0] == px[1] && px[1] == px[2],
+                    "La8 luma={luma} decoded as {px:?}"
+                );
+                assert_eq!(px[3], (i % 256) as u8);
+            }
+        }
     }
 }
