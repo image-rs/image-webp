@@ -23,10 +23,12 @@ impl ArithmeticEncoder {
 
     // we need to go back and add one to existing values
     fn add_one_to_output(&mut self) {
-        while let Some(value) = self.writer.pop() {
-            if value < 255 {
-                self.writer.push(value + 1);
-                break;
+        for value in self.writer.iter_mut().rev() {
+            if *value == 255 {
+                *value = 0;
+            } else {
+                *value += 1;
+                return;
             }
         }
     }
@@ -237,5 +239,13 @@ mod tests {
         encoder.write_with_tree(&KEYFRAME_YMODE_TREE, &KEYFRAME_YMODE_PROBS, TM_PRED);
         let write_buffer = encoder.flush_and_get_buffer();
         assert_eq!(&[233, 64, 0, 0], &*write_buffer);
+    }
+
+    #[test]
+    fn test_carry_propagation() {
+        let mut encoder = ArithmeticEncoder::new();
+        encoder.writer = vec![0, 0, 255, 255];
+        encoder.add_one_to_output();
+        assert_eq!(&encoder.writer, &[0, 1, 0, 0]);
     }
 }
