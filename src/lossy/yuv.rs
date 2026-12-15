@@ -385,6 +385,26 @@ fn fill_rgba_row_simple<const BPP: usize>(
 const YUV_FIX: i32 = 16;
 const YUV_HALF: i32 = 1 << (YUV_FIX - 1);
 
+fn fill_border_padding(plane: &mut [u8], stride: usize, valid_width: usize, valid_height: usize) {
+    if valid_width == 0 || valid_height == 0 {
+        return;
+    }
+
+    if valid_width < stride {
+        for row in plane.chunks_exact_mut(stride).take(valid_height) {
+            let edge = row[valid_width - 1];
+            row[valid_width..].fill(edge);
+        }
+    }
+
+    let last_row_start = (valid_height - 1) * stride;
+    let total_height = plane.len() / stride;
+    for y in valid_height..total_height {
+        let dst_start = y * stride;
+        plane.copy_within(last_row_start..last_row_start + stride, dst_start);
+    }
+}
+
 /// converts the whole image to yuv data and adds values on the end to make it match the macroblock sizes
 /// downscales the u/v data as well so it's half the width and height of the y data
 pub(crate) fn convert_image_yuv<const BPP: usize>(
@@ -404,37 +424,63 @@ pub(crate) fn convert_image_yuv<const BPP: usize>(
     let mut u_bytes = vec![0u8; chroma_size];
     let mut v_bytes = vec![0u8; chroma_size];
 
-    // loop through two rows at a time so that we can calculate the average of the 2x2 pixels
-    // for averaging for the chroma pixels when downscaling
-    for (((image_rows, y_rows), u_row), v_row) in image_data
-        .chunks_exact(BPP * width * 2)
-        .zip(y_bytes.chunks_exact_mut(luma_width * 2))
-        .zip(u_bytes.chunks_exact_mut(chroma_width))
-        .zip(v_bytes.chunks_exact_mut(chroma_width))
-    {
-        let (image_row_1, image_row_2) = image_rows.split_at(BPP * width);
-        let (y_row_1, y_row_2) = y_rows.split_at_mut(luma_width);
+    if width == 0 || height == 0 {
+        return (y_bytes, u_bytes, v_bytes);
+    }
 
-        for (((((row_1, row_2), y_pixels_1), y_pixels_2), u_pixel), v_pixel) in image_row_1
-            .chunks_exact(BPP * 2)
-            .zip(image_row_2.chunks_exact(BPP * 2))
-            .zip(y_row_1.chunks_exact_mut(2))
-            .zip(y_row_2.chunks_exact_mut(2))
-            .zip(u_row.iter_mut())
-            .zip(v_row.iter_mut())
-        {
-            let (rgb1, rgb2) = row_1.split_at(BPP);
-            let (rgb3, rgb4) = row_2.split_at(BPP);
+    let row_stride = BPP * width;
+    let valid_chroma_width = width.div_ceil(2);
+    let valid_chroma_height = height.div_ceil(2);
 
-            y_pixels_1[0] = rgb_to_y(rgb1);
-            y_pixels_1[1] = rgb_to_y(rgb2);
-            y_pixels_2[0] = rgb_to_y(rgb3);
-            y_pixels_2[1] = rgb_to_y(rgb4);
+    // Process 2x2 pixel blocks for 4:2:0 chroma downsampling, replicating the last
+    // column/row when width or height is odd.
+    for cy in 0..valid_chroma_height {
+        let y0 = cy * 2;
+        let y1 = (y0 + 1).min(height - 1);
+        let src_row0 = &image_data[y0 * row_stride..][..row_stride];
+        let src_row1 = &image_data[y1 * row_stride..][..row_stride];
 
-            *u_pixel = rgb_to_u_avg(rgb1, rgb2, rgb3, rgb4);
-            *v_pixel = rgb_to_v_avg(rgb1, rgb2, rgb3, rgb4);
+        let u_row = &mut u_bytes[cy * chroma_width..][..chroma_width];
+        let v_row = &mut v_bytes[cy * chroma_width..][..chroma_width];
+
+        for cx in 0..valid_chroma_width {
+            let x0 = cx * 2;
+            let x1 = (x0 + 1).min(width - 1);
+
+            let rgb1 = &src_row0[x0 * BPP..][..BPP];
+            let rgb2 = &src_row0[x1 * BPP..][..BPP];
+            let rgb3 = &src_row1[x0 * BPP..][..BPP];
+            let rgb4 = &src_row1[x1 * BPP..][..BPP];
+
+            y_bytes[y0 * luma_width + x0] = rgb_to_y(rgb1);
+            if x0 + 1 < width {
+                y_bytes[y0 * luma_width + x0 + 1] = rgb_to_y(rgb2);
+            }
+            if y0 + 1 < height {
+                y_bytes[(y0 + 1) * luma_width + x0] = rgb_to_y(rgb3);
+                if x0 + 1 < width {
+                    y_bytes[(y0 + 1) * luma_width + x0 + 1] = rgb_to_y(rgb4);
+                }
+            }
+
+            u_row[cx] = rgb_to_u_avg(rgb1, rgb2, rgb3, rgb4);
+            v_row[cx] = rgb_to_v_avg(rgb1, rgb2, rgb3, rgb4);
         }
     }
+
+    fill_border_padding(&mut y_bytes, luma_width, width, height);
+    fill_border_padding(
+        &mut u_bytes,
+        chroma_width,
+        valid_chroma_width,
+        valid_chroma_height,
+    );
+    fill_border_padding(
+        &mut v_bytes,
+        chroma_width,
+        valid_chroma_width,
+        valid_chroma_height,
+    );
 
     (y_bytes, u_bytes, v_bytes)
 }
@@ -455,6 +501,10 @@ pub(crate) fn convert_image_y<const BPP: usize>(
     let u_bytes = vec![127u8; chroma_size];
     let v_bytes = vec![127u8; chroma_size];
 
+    if width == 0 || height == 0 {
+        return (y_bytes, u_bytes, v_bytes);
+    }
+
     for (image_row, y_row) in image_data
         .chunks_exact(BPP * width)
         .zip(y_bytes.chunks_exact_mut(luma_width))
@@ -463,6 +513,8 @@ pub(crate) fn convert_image_y<const BPP: usize>(
             *y_pixel = image_value[0];
         }
     }
+
+    fill_border_padding(&mut y_bytes, luma_width, width, height);
 
     (y_bytes, u_bytes, v_bytes)
 }
@@ -578,5 +630,77 @@ mod tests {
         assert_eq!(yuv_to_r(y, v), 80);
         assert_eq!(yuv_to_g(y, u, v), 255);
         assert_eq!(yuv_to_b(y, u), 40);
+    }
+
+    #[test]
+    fn lossy_odd_and_non_multiple_of_16_dimensions_roundtrip() {
+        for &(w, h) in &[(1u32, 1u32), (1, 17), (17, 1), (5, 7), (17, 17)] {
+            let rgb = [240u8, 60, 180];
+            let mut img = Vec::with_capacity((w * h * 3) as usize);
+            for _ in 0..(w * h) {
+                img.extend_from_slice(&rgb);
+            }
+
+            let mut encoded = Vec::new();
+            let mut encoder = crate::WebPEncoder::new(&mut encoded);
+            encoder.set_params(crate::EncoderParams {
+                use_lossy: true,
+                lossy_quality: 95,
+                ..Default::default()
+            });
+            encoder.encode(&img, w, h, crate::ColorType::Rgb8).unwrap();
+
+            let decoded = webp::Decoder::new(&encoded).decode().unwrap();
+            for (i, px) in decoded.chunks_exact(3).enumerate() {
+                assert!(
+                    px[0].abs_diff(rgb[0]) <= 4
+                        && px[1].abs_diff(rgb[1]) <= 4
+                        && px[2].abs_diff(rgb[2]) <= 4,
+                    "{w}x{h} pixel {i} decoded as {px:?}, expected ~{rgb:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn convert_image_edge_replicates_partial_macroblocks() {
+        // Distinct pixel values at every (x, y) in 3x5 verify odd-edge computation and
+        // border replication of the rightmost column and bottommost row.
+        let px = |x: u8, y: u8| [40 + x * 60, 30 + y * 40, 200 - x * 30];
+        let mut rgb = Vec::with_capacity(3 * 5 * 3);
+        for y in 0..5u8 {
+            for x in 0..3u8 {
+                rgb.extend_from_slice(&px(x, y));
+            }
+        }
+        let (y, u, v) = convert_image_yuv::<3>(&rgb, 3, 5);
+        for row in 0..5 {
+            let edge = rgb_to_y(&px(2, row as u8));
+            assert_eq!(y[row * 16 + 2], edge);
+            assert!(y[row * 16 + 3..row * 16 + 16].iter().all(|&p| p == edge));
+        }
+        for row in 5..16 {
+            assert_eq!(&y[row * 16..row * 16 + 16], &y[4 * 16..4 * 16 + 16]);
+        }
+        for cy in 0..3 {
+            let y0 = (cy * 2) as u8;
+            let y1 = (y0 + 1).min(4);
+            let p0 = px(2, y0);
+            let p1 = px(2, y1);
+            let ue = rgb_to_u_avg(&p0, &p0, &p1, &p1);
+            let ve = rgb_to_v_avg(&p0, &p0, &p1, &p1);
+            assert_eq!(u[cy * 8 + 1], ue);
+            assert_eq!(v[cy * 8 + 1], ve);
+            assert!(u[cy * 8 + 2..cy * 8 + 8].iter().all(|&p| p == ue));
+            assert!(v[cy * 8 + 2..cy * 8 + 8].iter().all(|&p| p == ve));
+        }
+        for cy in 3..8 {
+            assert_eq!(&u[cy * 8..cy * 8 + 8], &u[2 * 8..2 * 8 + 8]);
+            assert_eq!(&v[cy * 8..cy * 8 + 8], &v[2 * 8..2 * 8 + 8]);
+        }
+
+        let (yl, _, _) = convert_image_y::<1>(&[200u8; 5 * 7], 5, 7);
+        assert_ne!(yl[0], 0);
+        assert!(yl.iter().all(|&p| p == yl[0]));
     }
 }
