@@ -47,6 +47,16 @@ quick_error! {
         InvalidDimensions {
             display("Invalid dimensions")
         }
+
+        /// The input buffer length does not match the image dimensions and color type.
+        InvalidBufferSize {
+            display("Invalid buffer size")
+        }
+
+        /// The requested quality is out of range (must be 0..=100).
+        InvalidQuality {
+            display("Invalid quality")
+        }
     }
 }
 
@@ -170,7 +180,7 @@ impl<W: Write> WebPEncoder<W> {
     ///
     /// # Panics
     ///
-    /// Panics if the image data is not of the indicated dimensions.
+    /// Panics if lossless encoding is used and the image data is not of the indicated dimensions.
     pub fn encode(
         mut self,
         data: &[u8],
@@ -391,5 +401,78 @@ mod tests {
             .unwrap();
         let decoded = webp::Decoder::new(&output).decode().unwrap();
         assert_eq!(img, *decoded);
+    }
+
+    #[test]
+    fn lossy_validates_dimensions_quality_and_buffer_size() {
+        let encode_lossy = |data: &[u8], w: u32, h: u32, color: ColorType, quality: u8| {
+            let mut output = Vec::new();
+            let mut encoder = WebPEncoder::new(&mut output);
+            encoder.set_params(EncoderParams {
+                use_lossy: true,
+                lossy_quality: quality,
+                ..Default::default()
+            });
+            encoder.encode(data, w, h, color).map(|()| output)
+        };
+
+        // Zero and >16383 dimensions must return InvalidDimensions (VP8 uses 14-bit dims).
+        assert!(matches!(
+            encode_lossy(&[], 0, 16, ColorType::Rgb8, 95),
+            Err(EncodingError::InvalidDimensions)
+        ));
+        assert!(matches!(
+            encode_lossy(&[], 16, 0, ColorType::Rgba8, 95),
+            Err(EncodingError::InvalidDimensions)
+        ));
+        assert!(matches!(
+            encode_lossy(&vec![0u8; 16384 * 3], 16384, 1, ColorType::Rgb8, 95),
+            Err(EncodingError::InvalidDimensions)
+        ));
+        assert!(matches!(
+            encode_lossy(&vec![0u8; 16384 * 4], 1, 16384, ColorType::Rgba8, 95),
+            Err(EncodingError::InvalidDimensions)
+        ));
+        assert!(matches!(
+            encode_lossy(&[], 70_000, 1, ColorType::L8, 95),
+            Err(EncodingError::InvalidDimensions)
+        ));
+
+        // Quality > 100 must return InvalidQuality instead of panicking.
+        assert!(matches!(
+            encode_lossy(&[0u8; 16 * 16 * 3], 16, 16, ColorType::Rgb8, 101),
+            Err(EncodingError::InvalidQuality)
+        ));
+        assert!(matches!(
+            encode_lossy(&[0u8; 16 * 16 * 3], 16, 16, ColorType::Rgb8, 255),
+            Err(EncodingError::InvalidQuality)
+        ));
+
+        // Buffer size mismatch must return InvalidBufferSize instead of panicking.
+        for &(color, bpp) in &[
+            (ColorType::L8, 1usize),
+            (ColorType::La8, 2),
+            (ColorType::Rgb8, 3),
+            (ColorType::Rgba8, 4),
+        ] {
+            let expected = 16 * 16 * bpp;
+            assert!(matches!(
+                encode_lossy(&vec![0u8; expected - 1], 16, 16, color, 95),
+                Err(EncodingError::InvalidBufferSize)
+            ));
+            assert!(matches!(
+                encode_lossy(&vec![0u8; expected + 1], 16, 16, color, 95),
+                Err(EncodingError::InvalidBufferSize)
+            ));
+        }
+
+        // Maximum valid VP8 dimensions (16383) and quality (100) succeed and decode cleanly.
+        let max_row = encode_lossy(&vec![128u8; 16383], 16383, 1, ColorType::L8, 100).unwrap();
+        let decoder = crate::WebPDecoder::new(std::io::Cursor::new(max_row)).unwrap();
+        assert_eq!(decoder.dimensions(), (16383, 1));
+
+        let max_col = encode_lossy(&vec![128u8; 16383], 1, 16383, ColorType::L8, 100).unwrap();
+        let decoder = crate::WebPDecoder::new(std::io::Cursor::new(max_col)).unwrap();
+        assert_eq!(decoder.dimensions(), (1, 16383));
     }
 }
