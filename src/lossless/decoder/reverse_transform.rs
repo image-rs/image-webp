@@ -46,12 +46,14 @@ pub(crate) fn apply_predictor_transform(
     for y in 1..height {
         for block_x in 0..block_xsize {
             let block_index = (y >> size_bits) * block_xsize + block_x;
-            let predictor = predictor_data[block_index * 4 + 1];
+            let predictor = predictor_data[block_index * 4 + 1] & 0xf;
             let start_index = (y * width + (block_x << size_bits).max(1)) * 4;
             let end_index = (y * width + ((block_x + 1) << size_bits).min(width)) * 4;
 
             match predictor {
-                0 => apply_predictor_transform_0(image_data, start_index..end_index, width),
+                0 | 14 | 15 => {
+                    apply_predictor_transform_0(image_data, start_index..end_index, width)
+                }
                 1 => apply_predictor_transform_1(image_data, start_index..end_index, width),
                 2 => apply_predictor_transform_2(image_data, start_index..end_index, width),
                 3 => apply_predictor_transform_3(image_data, start_index..end_index, width),
@@ -65,7 +67,7 @@ pub(crate) fn apply_predictor_transform(
                 11 => apply_predictor_transform_11(image_data, start_index..end_index, width),
                 12 => apply_predictor_transform_12(image_data, start_index..end_index, width),
                 13 => apply_predictor_transform_13(image_data, start_index..end_index, width),
-                _ => {}
+                _ => unreachable!(),
             }
         }
     }
@@ -712,5 +714,63 @@ mod benches {
         b.iter(|| {
             super::apply_subtract_green_transform(black_box(&mut data));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_predictor_transform;
+
+    #[test]
+    fn predictor_modes_14_and_15_match_mode_0() {
+        let width = 2u16;
+        let height = 2u16;
+        let size_bits = 2u8;
+        let initial = [
+            10u8, 20, 30, 1, // (0, 0)
+            40, 50, 60, 2, // (1, 0)
+            70, 80, 90, 3, // (0, 1)
+            11, 22, 33, 4, // (1, 1) - interior pixel predicted using block mode
+        ];
+
+        let mut expected = initial;
+        apply_predictor_transform(&mut expected, width, height, size_bits, &[0, 0, 0, 0]).unwrap();
+
+        for mode in [14u8, 15u8] {
+            let mut actual = initial;
+            apply_predictor_transform(&mut actual, width, height, size_bits, &[0, mode, 0, 0])
+                .unwrap();
+            assert_eq!(
+                actual, expected,
+                "predictor mode {mode} should match mode 0"
+            );
+        }
+    }
+
+    #[test]
+    fn predictor_mode_uses_low_4_bits() {
+        let width = 2u16;
+        let height = 2u16;
+        let size_bits = 2u8;
+        let initial = [
+            10u8, 20, 30, 1, // (0, 0)
+            40, 50, 60, 2, // (1, 0)
+            70, 80, 90, 3, // (0, 1)
+            11, 22, 33, 4, // (1, 1)
+        ];
+
+        for (raw, exp) in [(16u8, 0u8), (17, 1), (29, 13), (30, 0), (31, 0), (255, 0)] {
+            let mut expected = initial;
+            apply_predictor_transform(&mut expected, width, height, size_bits, &[0, exp, 0, 0])
+                .unwrap();
+
+            let mut actual = initial;
+            apply_predictor_transform(&mut actual, width, height, size_bits, &[0, raw, 0, 0])
+                .unwrap();
+            assert_eq!(
+                actual, expected,
+                "raw predictor {raw} should match mode {exp}"
+            );
+        }
     }
 }
