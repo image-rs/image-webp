@@ -249,6 +249,23 @@ fn test_vp8l_max_width_and_height_dimensions() {
     assert_eq!(decoder.dimensions(), (16384, 16384));
 }
 
+/// Regression test for #182 and #215: in an animation frame with an alpha chunk, a VP8
+/// bitstream larger than the frame (#215) or 0 x 0 (#182) must be an error, not a panic.
+#[test]
+fn animated_alpha_vp8_size_mismatch_is_an_error() {
+    for bytes in [
+        &include_bytes!("images/regression/anmf_alph_vp8_larger.webp")[..],
+        &include_bytes!("images/regression/anmf_alph_vp8_zero.webp")[..],
+    ] {
+        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).unwrap();
+        let mut buf = vec![0; decoder.output_buffer_size().unwrap()];
+        assert!(matches!(
+            decoder.read_image(&mut buf),
+            Err(image_webp::DecodingError::InconsistentImageSizes)
+        ));
+    }
+}
+
 /// Regression test: `reset_animation` must restore the canvas to its initial
 /// state. Frame 1 must not be composited on top of whatever the last decoded
 /// frame left behind.
