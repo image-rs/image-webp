@@ -26,7 +26,7 @@ pub enum ColorType {
 }
 
 impl ColorType {
-    fn has_alpha(self) -> bool {
+    pub(crate) fn has_alpha(self) -> bool {
         self == ColorType::La8 || self == ColorType::Rgba8
     }
 }
@@ -325,6 +325,110 @@ mod tests {
 
         let exif2 = decoder.exif_metadata().unwrap();
         assert_eq!(Some(exif), exif2);
+    }
+
+    /// The first transform of a lossless image in a simple container
+    fn first_transform(webp: &[u8]) -> u8 {
+        // RIFF header, VP8L chunk header, signature, then size and flags
+        webp[12 + 8 + 5] & 0b111
+    }
+
+    #[test]
+    fn few_colors_are_indexed() {
+        const COLOR_INDEXING: u8 = 0b111;
+        let (width, height) = (237, 113);
+        let mut rng = rand::thread_rng();
+
+        for colors in [1, 2, 3, 4, 5, 16, 17, 256] {
+            let mut palette = vec![0; colors * 4];
+            rng.fill_bytes(&mut palette);
+            let mut indices = vec![0; width * height];
+            rng.fill_bytes(&mut indices);
+
+            for (color, bytes_per_pixel) in [
+                (ColorType::Rgba8, 4),
+                (ColorType::Rgb8, 3),
+                (ColorType::La8, 2),
+                (ColorType::L8, 1),
+            ] {
+                // palette entries may repeat once channels are dropped
+                let img: Vec<u8> = indices
+                    .iter()
+                    .flat_map(|&i| &palette[i as usize % colors * 4..][..bytes_per_pixel])
+                    .copied()
+                    .collect();
+
+                let mut output = Vec::new();
+                WebPEncoder::new(&mut output)
+                    .encode(&img, width as u32, height as u32, color)
+                    .unwrap();
+                if (2..=16).contains(&colors) {
+                    assert_eq!(
+                        first_transform(&output),
+                        COLOR_INDEXING,
+                        "{colors} {color:?}"
+                    );
+                }
+
+                let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(&output)).unwrap();
+                let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
+                decoder.read_image(&mut decoded).unwrap();
+                let expanded: Vec<u8> = match color {
+                    ColorType::L8 => img.iter().flat_map(|&p| [p, p, p]).collect(),
+                    ColorType::La8 => img
+                        .chunks(2)
+                        .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                        .collect(),
+                    _ => img.clone(),
+                };
+                assert_eq!(decoded, expanded, "{colors} {color:?}");
+
+                let libwebp = webp::Decoder::new(&output).decode().unwrap();
+                assert_eq!(*libwebp, expanded[..], "libwebp {colors} {color:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn few_alpha_levels_survive_lossy_encoding() {
+        let (width, height) = (237, 113);
+        let mut img = vec![0; width * height * 4];
+        rand::thread_rng().fill_bytes(&mut img);
+        for (i, pixel) in img.chunks_exact_mut(4).enumerate() {
+            pixel[3] = [0, 128, 255][i % 7 % 3];
+        }
+
+        let mut output = Vec::new();
+        let mut encoder = WebPEncoder::new(&mut output);
+        encoder.set_params(EncoderParams {
+            use_lossy: true,
+            ..Default::default()
+        });
+        encoder
+            .encode(&img, width as u32, height as u32, ColorType::Rgba8)
+            .unwrap();
+
+        let alpha = |rgba: &[u8]| rgba.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>();
+        let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(&output)).unwrap();
+        let mut decoded = vec![0; img.len()];
+        decoder.read_image(&mut decoded).unwrap();
+        assert_eq!(alpha(&decoded), alpha(&img));
+        let libwebp = webp::Decoder::new(&output).decode().unwrap();
+        assert_eq!(alpha(&libwebp), alpha(&img));
+    }
+
+    #[test]
+    fn smooth_images_are_predicted() {
+        const SUBTRACT_GREEN: u8 = 0b101;
+        let img: Vec<u8> = (0..256 * 256)
+            .map(|i| (i % 256 / 2 + i / 256 / 2) as u8)
+            .collect();
+
+        let mut output = Vec::new();
+        WebPEncoder::new(&mut output)
+            .encode(&img, 256, 256, ColorType::L8)
+            .unwrap();
+        assert_eq!(first_transform(&output), SUBTRACT_GREEN);
     }
 
     #[test]
