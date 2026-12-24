@@ -279,3 +279,59 @@ fn reset_animation_restores_initial_canvas() {
         "frame 1 after reset_animation differs from the first decode"
     );
 }
+
+/// Builds an animated WebP with one square frame, made of an uncompressed ALPH chunk of the size
+/// of the frame and a VP8 chunk holding a picture of `picture_size`.
+fn animated_lossy_with_alpha_webp(frame_size: u32, picture_size: u32) -> Vec<u8> {
+    fn chunk(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = [name.as_slice(), &(data.len() as u32).to_le_bytes(), data].concat();
+        chunk.resize(chunk.len().next_multiple_of(2), 0);
+        chunk
+    }
+
+    let mut params = image_webp::EncoderParams::default();
+    params.use_lossy = true;
+    let mut still = Vec::new();
+    let mut encoder = image_webp::WebPEncoder::new(&mut still);
+    encoder.set_params(params);
+    encoder
+        .encode(
+            &vec![128; (picture_size * picture_size * 3) as usize],
+            picture_size,
+            picture_size,
+            image_webp::ColorType::Rgb8,
+        )
+        .unwrap();
+    let vp8 = &still[12..]; // the still image is a RIFF header followed by the VP8 chunk
+
+    let size = &(frame_size - 1).to_le_bytes()[..3];
+    let alpha = vec![0; 1 + (frame_size * frame_size) as usize];
+    let anmf = [&[0; 6], size, size, &[0; 4], &chunk(b"ALPH", &alpha), vp8].concat();
+    let chunks = [
+        b"WEBP".to_vec(),
+        chunk(b"VP8X", &[&[0b0001_0010, 0, 0, 0], size, size].concat()),
+        chunk(b"ANIM", &[0; 6]),
+        chunk(b"ANMF", &anmf),
+    ];
+    chunk(b"RIFF", &chunks.concat())
+}
+
+/// Regression test: when a frame had an ALPH chunk, the size of its lossy picture was not compared
+/// with the size of the frame. The decoder panicked, or accepted some of the smaller pictures.
+#[test]
+fn animated_lossy_with_alpha_size_mismatch() {
+    let decode = |frame_size, picture_size| {
+        let data = animated_lossy_with_alpha_webp(frame_size, picture_size);
+        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).unwrap();
+        let mut frame = vec![0; decoder.output_buffer_size().unwrap()];
+        decoder.read_frame(&mut frame)
+    };
+
+    assert!(decode(16, 16).is_ok());
+    for picture_size in [32, 17, 15, 8] {
+        assert!(matches!(
+            decode(16, picture_size),
+            Err(image_webp::DecodingError::InconsistentImageSizes)
+        ));
+    }
+}
