@@ -64,8 +64,15 @@ pub(crate) fn composite_frame(
     // Clear rectangle occupied by previous frame.
     // The canvas is always RGBA (4 bytes/pixel) regardless of whether the
     // current frame carries alpha, so we always clear with 4-byte pixels.
+    // Disposal applies to the previous frame's rectangle only, no matter how
+    // large the current frame is.
     if let Some(clear_color) = clear_color {
-        if frame_is_full_size {
+        let previous_frame_is_full_size = previous_frame_offset_x == 0
+            && previous_frame_offset_y == 0
+            && previous_frame_width == canvas_width
+            && previous_frame_height == canvas_height;
+
+        if previous_frame_is_full_size {
             for pixel in canvas.chunks_exact_mut(4) {
                 pixel.copy_from_slice(&clear_color);
             }
@@ -415,5 +422,48 @@ mod tests {
         // Pixels outside both rectangles should be untouched.
         let pixel = &canvas[7 * 4..7 * 4 + 4];
         assert_eq!(pixel, [0xAA, 0xAA, 0xAA, 0xAA], "untouched pixel modified");
+    }
+
+    /// Regression test: disposing a sub-frame to background must only clear
+    /// that sub-frame's rectangle, even if the next frame covers the canvas.
+    #[test]
+    fn dispose_clear_only_previous_rect_for_fullsize_frame() {
+        let w = 4u32;
+        let h = 2u32;
+        let mut canvas = vec![0u8; (w * h * 4) as usize];
+        for pixel in canvas.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[200, 100, 50, 255]);
+        }
+        // Fully transparent, full-size, alpha-blended frame.
+        let frame = vec![0u8; (w * h * 4) as usize];
+
+        // Previous frame: 2x2 square at the right edge, disposed to background.
+        composite_frame(
+            &mut canvas,
+            w,
+            h,
+            Some([0, 0, 0, 0]),
+            &frame,
+            0,
+            0,
+            w,
+            h,
+            true, // frame_has_alpha
+            true, // frame_use_alpha_blending
+            2,
+            2,
+            2,
+            0,
+        );
+
+        for (i, pixel) in canvas.chunks_exact(4).enumerate() {
+            let x = i % w as usize;
+            let expected = if x >= 2 {
+                [0, 0, 0, 0]
+            } else {
+                [200, 100, 50, 255]
+            };
+            assert_eq!(pixel, expected, "pixel {i} wrong: {pixel:?}");
+        }
     }
 }
