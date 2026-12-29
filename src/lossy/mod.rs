@@ -1,6 +1,6 @@
 use byteorder_lite::{LittleEndian, ReadBytesExt};
 use std::default::Default;
-use std::io::Read;
+use std::io::{self, Read};
 
 use crate::decoder::{DecodingError, UpsamplingMethod};
 use common::*;
@@ -347,6 +347,31 @@ impl<R: Read> Vp8Decoder<R> {
         self.b.check(res, ())
     }
 
+    fn read_partition(&mut self, size: usize) -> Result<Vec<[u8; 4]>, DecodingError> {
+        const INITIAL_CHUNK_BYTES: usize = 4096;
+        let mut buf: Vec<[u8; 4]> = Vec::new();
+        let mut read = 0;
+        while read < size {
+            if read == buf.len() * 4 {
+                let next_bytes = if buf.is_empty() {
+                    size.min(INITIAL_CHUNK_BYTES)
+                } else {
+                    (buf.len() * 4).saturating_mul(2).min(size)
+                };
+                buf.resize(next_bytes.div_ceil(4), [0; 4]);
+            }
+            let end = (buf.len() * 4).min(size);
+            let dst = &mut buf.as_flattened_mut()[read..end];
+            match self.r.read(dst) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                Ok(n) => read += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(buf)
+    }
+
     fn init_partitions(&mut self, n: usize) -> Result<(), DecodingError> {
         if n > 1 {
             let mut sizes = vec![0; 3 * n - 3];
@@ -358,9 +383,7 @@ impl<R: Read> Vp8Decoder<R> {
                     .expect("Reading from &[u8] can't fail and the chunk is complete");
 
                 let size = size as usize;
-                let mut buf = vec![[0; 4]; size.div_ceil(4)];
-                let bytes: &mut [u8] = buf.as_flattened_mut();
-                self.r.read_exact(&mut bytes[..size])?;
+                let buf = self.read_partition(size)?;
                 self.partitions[i].init(buf, size)?;
             }
         }
@@ -540,9 +563,7 @@ impl<R: Read> Vp8Decoder<R> {
         self.left_border_v = vec![129u8; 1 + 8];
 
         let size = first_partition_size as usize;
-        let mut buf = vec![[0; 4]; size.div_ceil(4)];
-        let bytes: &mut [u8] = buf.as_flattened_mut();
-        self.r.read_exact(&mut bytes[..size])?;
+        let buf = self.read_partition(size)?;
 
         // initialise binary decoder
         self.b.init(buf, size)?;
@@ -1381,5 +1402,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn read_partition_handles_truncated_and_chunked_inputs() {
+        struct ShortReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            max_chunk: usize,
+        }
+
+        impl Read for ShortReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let remaining = self.data.len() - self.pos;
+                let n = remaining.min(buf.len()).min(self.max_chunk);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        // Claimed 14 MiB partition on a tiny reader must return UnexpectedEof.
+        let mut decoder = Vp8Decoder::new(io::Cursor::new(&b"short"[..]));
+        let err = decoder.read_partition(14_194_042).unwrap_err();
+        assert!(
+            matches!(err, DecodingError::IoError(e) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+
+        // Size 0 succeeds with an empty buffer.
+        let mut decoder = Vp8Decoder::new(io::Cursor::new(&[][..]));
+        assert!(decoder.read_partition(0).unwrap().is_empty());
+
+        // Non-multiple-of-4 size preserves exact bytes and zero-pads the tail.
+        let payload = [1u8, 2, 3, 4, 5, 6, 7];
+        let mut decoder = Vp8Decoder::new(ShortReader {
+            data: &payload,
+            pos: 0,
+            max_chunk: 2,
+        });
+        let chunks = decoder.read_partition(payload.len()).unwrap();
+        assert_eq!(chunks, vec![[1, 2, 3, 4], [5, 6, 7, 0]]);
+
+        // Multi-chunk read grows past the initial 4 KiB buffer accurately.
+        let big: Vec<u8> = (0..10_000usize).map(|i| (i % 251) as u8).collect();
+        let mut decoder = Vp8Decoder::new(ShortReader {
+            data: &big,
+            pos: 0,
+            max_chunk: 333,
+        });
+        let chunks = decoder.read_partition(big.len()).unwrap();
+        assert_eq!(chunks.as_flattened(), big.as_slice());
     }
 }
