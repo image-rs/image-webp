@@ -26,50 +26,6 @@
 //! would be (9*u0 + 3*u1 + 3*u2 + u3 + 8) / 16 and similar for the other pixels
 //! The edges are mirrored, so for the pixel 1 down and 0 from the left it uses (9*u0 + 3*u2 + 3*u0 + u2 + 8) / 16
 
-/// `_mm_mulhi_epu16` emulation
-fn mulhi(v: u8, coeff: u16) -> i32 {
-    ((u32::from(v) * u32::from(coeff)) >> 8) as i32
-}
-
-/// This function has been rewritten to encourage auto-vectorization.
-///
-/// Based on [src/dsp/yuv.h](https://github.com/webmproject/libwebp/blob/8534f53960befac04c9631e6e50d21dcb42dfeaf/src/dsp/yuv.h#L79)
-/// from the libwebp source.
-/// ```text
-/// const YUV_FIX2: i32 = 6;
-/// const YUV_MASK2: i32 = (256 << YUV_FIX2) - 1;
-/// fn clip(v: i32) -> u8 {
-///     if (v & !YUV_MASK2) == 0 {
-///         (v >> YUV_FIX2) as u8
-///     } else if v < 0 {
-///         0
-///     } else {
-///         255
-///     }
-/// }
-/// ```
-// Clippy suggests the clamp method, but it seems to optimize worse as of rustc 1.82.0 nightly.
-#[allow(clippy::manual_clamp)]
-fn clip(v: i32) -> u8 {
-    const YUV_FIX2: i32 = 6;
-    (v >> YUV_FIX2).max(0).min(255) as u8
-}
-
-#[inline(always)]
-fn yuv_to_r(y: u8, v: u8) -> u8 {
-    clip(mulhi(y, 19077) + mulhi(v, 26149) - 14234)
-}
-
-#[inline(always)]
-fn yuv_to_g(y: u8, u: u8, v: u8) -> u8 {
-    clip(mulhi(y, 19077) - mulhi(u, 6419) - mulhi(v, 13320) + 8708)
-}
-
-#[inline(always)]
-fn yuv_to_b(y: u8, u: u8) -> u8 {
-    clip(mulhi(y, 19077) + mulhi(u, 33050) - 17685)
-}
-
 /// Fills an rgb buffer with the image from the yuv buffers
 /// Size of the buffer is assumed to be correct
 /// BPP is short for bytes per pixel, allows both rgb and rgba to be decoded
@@ -104,31 +60,41 @@ pub(crate) fn fill_rgb_buffer_fancy<const BPP: usize>(
         .windows(chroma_buffer_width * 2)
         .step_by(chroma_buffer_width);
 
-    for (((row_buffer, y_rows), u_rows), v_rows) in (&mut main_row_chunks)
-        .zip(&mut main_y_chunks)
-        .zip(&mut main_u_windows)
-        .zip(&mut main_v_windows)
-    {
-        let (u_row_1, u_row_2) = u_rows.split_at(chroma_buffer_width);
-        let (v_row_1, v_row_2) = v_rows.split_at(chroma_buffer_width);
-        let (row_buf_1, row_buf_2) = row_buffer.split_at_mut(width * BPP);
-        let (y_row_1, y_row_2) = y_rows.split_at(buffer_width);
-        fill_row_fancy_with_2_uv_rows::<BPP>(
-            row_buf_1,
-            &y_row_1[..width],
-            &u_row_1[..chroma_width],
-            &u_row_2[..chroma_width],
-            &v_row_1[..chroma_width],
-            &v_row_2[..chroma_width],
-        );
-        fill_row_fancy_with_2_uv_rows::<BPP>(
-            row_buf_2,
-            &y_row_2[..width],
-            &u_row_2[..chroma_width],
-            &u_row_1[..chroma_width],
-            &v_row_2[..chroma_width],
-            &v_row_1[..chroma_width],
-        );
+    if height > 2 {
+        // The first half holds the interpolated U components, the second half the interpolated V components.
+        // They are allocated as one Vec for efficiency (only one allocation) even though they are 2 Vecs logically.
+        // That is why it is `2 * width` long.
+        // This allocation and zero-initialization is done once per image/frame and does not show up on the profiler.
+        let mut upsampled = vec![0; 2 * width];
+
+        for (((row_buffer, y_rows), u_rows), v_rows) in (&mut main_row_chunks)
+            .zip(&mut main_y_chunks)
+            .zip(&mut main_u_windows)
+            .zip(&mut main_v_windows)
+        {
+            let (u_row_1, u_row_2) = u_rows.split_at(chroma_buffer_width);
+            let (v_row_1, v_row_2) = v_rows.split_at(chroma_buffer_width);
+            let (row_buf_1, row_buf_2) = row_buffer.split_at_mut(width * BPP);
+            let (y_row_1, y_row_2) = y_rows.split_at(buffer_width);
+            fill_row_fancy_with_2_uv_rows::<BPP>(
+                row_buf_1,
+                &y_row_1[..width],
+                &u_row_1[..chroma_width],
+                &u_row_2[..chroma_width],
+                &v_row_1[..chroma_width],
+                &v_row_2[..chroma_width],
+                &mut upsampled,
+            );
+            fill_row_fancy_with_2_uv_rows::<BPP>(
+                row_buf_2,
+                &y_row_2[..width],
+                &u_row_2[..chroma_width],
+                &u_row_1[..chroma_width],
+                &v_row_2[..chroma_width],
+                &v_row_1[..chroma_width],
+                &mut upsampled,
+            );
+        }
     }
 
     let final_row_buffer = main_row_chunks.into_remainder();
@@ -159,63 +125,108 @@ fn fill_row_fancy_with_2_uv_rows<const BPP: usize>(
     u_row_2: &[u8],
     v_row_1: &[u8],
     v_row_2: &[u8],
+    upsampled: &mut [u8],
 ) {
-    // need to do left pixel separately since it will only have one u/v value
+    let (u_upsampled, v_upsampled) = upsampled.split_at_mut(y_row.len());
+    upsample_chroma_row(u_upsampled, u_row_1, u_row_2);
+    upsample_chroma_row(v_upsampled, v_row_1, v_row_2);
+    for (((rgb, &y), &u), &v) in row_buffer
+        .chunks_exact_mut(BPP)
+        .zip(y_row)
+        .zip(u_upsampled.iter())
+        .zip(v_upsampled.iter())
     {
-        let rgb1 = &mut row_buffer[0..3];
-        let y_value = y_row[0];
-        // first pixel uses the first u/v as the main one
-        let u_value = get_fancy_chroma_value(u_row_1[0], u_row_1[0], u_row_2[0], u_row_2[0]);
-        let v_value = get_fancy_chroma_value(v_row_1[0], v_row_1[0], v_row_2[0], v_row_2[0]);
-        set_pixel(rgb1, y_value, u_value, v_value);
+        set_pixel(rgb, y, u, v);
     }
+}
 
-    let rest_row_buffer = &mut row_buffer[BPP..];
-    let rest_y_row = &y_row[1..];
+// `_mm_mulhi_epu16` emulation
+//
+// Computes `(v as u32 * coeff as u32) >> 8` without widening to 32 bits.
+//
+// Splitting `coeff` into its high and low bytes gives:
+//   (v * coeff) >> 8
+// = (v * (coeff & !0xff) + v * (coeff & 0xff)) >> 8
+// = v * (coeff >> 8) + ((v * (coeff & 0xff)) >> 8)
+//
+// For the coefficients used below, all results fit in a `u16` (the largest is below
+// 33,000), and they match the non-negative results of the old signed `mulhi_ref` exactly.
+#[inline(always)]
+fn mulhi(v: u8, coeff: u16) -> u16 {
+    u16::from(v) * (coeff >> 8) + ((u16::from(v) * (coeff & 0xff)) >> 8)
+}
 
-    // we do two pixels at a time since they share the same u/v values
-    let mut main_row_chunks = rest_row_buffer.chunks_exact_mut(BPP * 2);
-    let mut main_y_chunks = rest_y_row.chunks_exact(2);
+/// Optimized equivalent of tests::clip_ref, see its docs for details
+#[inline(always)]
+fn clip(v: u16) -> u8 {
+    (v >> 6).min(255) as u8
+}
 
-    for (((((rgb, y_val), u_val_1), u_val_2), v_val_1), v_val_2) in (&mut main_row_chunks)
-        .zip(&mut main_y_chunks)
-        .zip(u_row_1.windows(2))
-        .zip(u_row_2.windows(2))
-        .zip(v_row_1.windows(2))
-        .zip(v_row_2.windows(2))
+/// Computes the chroma-dependent terms for 16-bit YUV-to-RGB conversion.
+///
+/// The returned array is [R, G, B].
+///
+/// The coefficients are libwebp's fixed-point  YUV-to-RGB coefficients.
+///
+/// Separating the chroma computation lets callers converting multiple pixels that
+/// share the same `u` and `v` (chroma) values compute them only once.
+#[inline(always)]
+fn yuv_chroma(u: u8, v: u8) -> [u16; 3] {
+    [
+        mulhi(v, 26149),
+        mulhi(u, 6419) + mulhi(v, 13320),
+        mulhi(u, 33050),
+    ]
+}
+
+/// Converts one YUV pixel to RGB using only 16-bit unsigned arithmetic and precomputed
+/// chroma terms from [`yuv_chroma`].
+///
+/// This is an exact, vectorization-friendly rewrite of [`yuv_to_r_ref`], [`yuv_to_g_ref`],
+/// and [`yuv_to_b_ref`]. Those functions use signed 32-bit intermediates and an arithmetic
+/// right shift for clipping, which prevents LLVM from auto-vectorizing the per-pixel loop.
+/// Here, every intermediate is a `u16` and negative values are clipped to zero with
+/// `saturating_sub` before the shift. The equivalence of the two implementations is checked
+/// exhaustively by `yuv_to_rgb_matches_reference` in the tests below.
+#[inline(always)]
+fn yuv_to_rgb_with_chroma(y: u8, chroma: [u16; 3]) -> [u8; 3] {
+    // 19077 is libwebp's fixed-point coefficient for luma.
+    // The final result is scaled by 2^6, which is why `clip` shifts right by 6
+    // and the offsets below are subtracted before that shift.
+    let y = mulhi(y, 19077);
+    let [chroma_r, chroma_g, chroma_b] = chroma;
+
+    // Each channel is a non-negative sum minus an offset. If the offset is larger, the
+    // reference code produced a negative `i32` that `clip_ref` mapped to zero;
+    // `saturating_sub` does the same directly on `u16`. The largest sums are below 52,000,
+    // so none of these additions can overflow `u16`.
+    [
+        clip((y + chroma_r).saturating_sub(14234)),
+        clip((y + 8708).saturating_sub(chroma_g)),
+        clip((y + chroma_b).saturating_sub(17685)),
+    ]
+}
+
+/// Converts one YUV pixel to RGB
+#[inline(always)]
+fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
+    yuv_to_rgb_with_chroma(y, yuv_chroma(u, v))
+}
+
+fn upsample_chroma_row(upsampled: &mut [u8], row_1: &[u8], row_2: &[u8]) {
+    upsampled[0] = get_fancy_chroma_value(row_1[0], row_1[0], row_2[0], row_2[0]);
+    let pairs = (upsampled.len() - 1) / 2;
+    for ((pixels, (&a, &b)), (&c, &d)) in upsampled[1..][..2 * pairs]
+        .chunks_exact_mut(2)
+        .zip(row_1.iter().zip(&row_1[1..]))
+        .zip(row_2.iter().zip(&row_2[1..]))
     {
-        {
-            let rgb1 = &mut rgb[0..3];
-            let y_value = y_val[0];
-            // first pixel uses the first u/v as the main one
-            let u_value = get_fancy_chroma_value(u_val_1[0], u_val_1[1], u_val_2[0], u_val_2[1]);
-            let v_value = get_fancy_chroma_value(v_val_1[0], v_val_1[1], v_val_2[0], v_val_2[1]);
-            set_pixel(rgb1, y_value, u_value, v_value);
-        }
-        {
-            let rgb2 = &mut rgb[BPP..];
-            let y_value = y_val[1];
-            let u_value = get_fancy_chroma_value(u_val_1[1], u_val_1[0], u_val_2[1], u_val_2[0]);
-            let v_value = get_fancy_chroma_value(v_val_1[1], v_val_1[0], v_val_2[1], v_val_2[0]);
-            set_pixel(rgb2, y_value, u_value, v_value);
-        }
+        pixels[0] = get_fancy_chroma_value(a, b, c, d);
+        pixels[1] = get_fancy_chroma_value(b, a, d, c);
     }
-
-    let final_pixel = main_row_chunks.into_remainder();
-    let final_y = main_y_chunks.remainder();
-
-    if let (rgb, [y_value]) = (final_pixel, final_y) {
-        let final_u_1 = *u_row_1.last().unwrap();
-        let final_u_2 = *u_row_2.last().unwrap();
-
-        let final_v_1 = *v_row_1.last().unwrap();
-        let final_v_2 = *v_row_2.last().unwrap();
-
-        let rgb1 = &mut rgb[0..3];
-        // first pixel uses the first u/v as the main one
-        let u_value = get_fancy_chroma_value(final_u_1, final_u_1, final_u_2, final_u_2);
-        let v_value = get_fancy_chroma_value(final_v_1, final_v_1, final_v_2, final_v_2);
-        set_pixel(rgb1, *y_value, u_value, v_value);
+    if upsampled.len() % 2 == 0 {
+        let (a, c) = (row_1[pairs], row_2[pairs]);
+        upsampled[2 * pairs + 1] = get_fancy_chroma_value(a, a, c, c);
     }
 }
 
@@ -281,15 +292,23 @@ fn get_fancy_chroma_value(main: u8, secondary1: u8, secondary2: u8, tertiary: u8
     ((9 * val0 + 3 * val1 + 3 * val2 + val3 + 8) / 16) as u8
 }
 
-#[inline]
+#[inline(always)]
 fn set_pixel(rgb: &mut [u8], y: u8, u: u8, v: u8) {
-    rgb[0] = yuv_to_r(y, v);
-    rgb[1] = yuv_to_g(y, u, v);
-    rgb[2] = yuv_to_b(y, u);
+    let [r, g, b] = yuv_to_rgb(y, u, v);
+    rgb[0] = r;
+    rgb[1] = g;
+    rgb[2] = b;
 }
 
-/// Simple conversion, not currently used but could add a config to allow for using the simple
-#[allow(unused)]
+#[inline(always)]
+fn set_pixel_with_chroma(rgb: &mut [u8], y: u8, chroma: [u16; 3]) {
+    let [r, g, b] = yuv_to_rgb_with_chroma(y, chroma);
+    rgb[0] = r;
+    rgb[1] = g;
+    rgb[2] = b;
+}
+
+// implements the behavior of `dwebp -nofancy`
 pub(crate) fn fill_rgb_buffer_simple<const BPP: usize>(
     buffer: &mut [u8],
     y_buffer: &[u8],
@@ -338,26 +357,10 @@ fn fill_rgba_row_simple<const BPP: usize>(
         .zip(&mut u_iter)
         .zip(&mut v_iter)
     {
-        let coeffs = [
-            mulhi(v, 26149),
-            mulhi(u, 6419),
-            mulhi(v, 13320),
-            mulhi(u, 33050),
-        ];
-
-        let get_r = |y: u8| clip(mulhi(y, 19077) + coeffs[0] - 14234);
-        let get_g = |y: u8| clip(mulhi(y, 19077) - coeffs[1] - coeffs[2] + 8708);
-        let get_b = |y: u8| clip(mulhi(y, 19077) + coeffs[3] - 17685);
-
-        let rgb1 = &mut rgb[0..3];
-        rgb1[0] = get_r(y[0]);
-        rgb1[1] = get_g(y[0]);
-        rgb1[2] = get_b(y[0]);
-
-        let rgb2 = &mut rgb[BPP..];
-        rgb2[0] = get_r(y[1]);
-        rgb2[1] = get_g(y[1]);
-        rgb2[2] = get_b(y[1]);
+        let chroma = yuv_chroma(u, v);
+        let (rgb1, rgb2) = rgb.split_at_mut(BPP);
+        set_pixel_with_chroma(&mut rgb1[..3], y[0], chroma);
+        set_pixel_with_chroma(&mut rgb2[..3], y[1], chroma);
     }
 
     let remainder = rgb_chunks.into_remainder();
@@ -367,16 +370,7 @@ fn fill_rgba_row_simple<const BPP: usize>(
             u_iter.next(),
             v_iter.next(),
         ) {
-            let coeffs = [
-                mulhi(v, 26149),
-                mulhi(u, 6419),
-                mulhi(v, 13320),
-                mulhi(u, 33050),
-            ];
-
-            remainder[0] = clip(mulhi(y, 19077) + coeffs[0] - 14234);
-            remainder[1] = clip(mulhi(y, 19077) - coeffs[1] - coeffs[2] + 8708);
-            remainder[2] = clip(mulhi(y, 19077) + coeffs[3] - 17685);
+            set_pixel(remainder, y, u, v);
         }
     }
 }
@@ -515,6 +509,50 @@ fn rgb_to_v_raw(rgb: &[u8]) -> i32 {
 mod tests {
     use super::*;
 
+    // Conversion functions ported from libwebp,
+    // used as a reference for our optimized codepath
+
+    /// `_mm_mulhi_epu16` emulation
+    fn mulhi_ref(v: u8, coeff: u16) -> i32 {
+        ((u32::from(v) * u32::from(coeff)) >> 8) as i32
+    }
+
+    /// Based on [src/dsp/yuv.h](https://github.com/webmproject/libwebp/blob/8534f53960befac04c9631e6e50d21dcb42dfeaf/src/dsp/yuv.h#L79)
+    /// from the libwebp source.
+    /// ```text
+    /// const YUV_FIX2: i32 = 6;
+    /// const YUV_MASK2: i32 = (256 << YUV_FIX2) - 1;
+    /// fn clip(v: i32) -> u8 {
+    ///     if (v & !YUV_MASK2) == 0 {
+    ///         (v >> YUV_FIX2) as u8
+    ///     } else if v < 0 {
+    ///         0
+    ///     } else {
+    ///         255
+    ///     }
+    /// }
+    /// ```
+    // Clippy suggests the clamp method, but it seems to optimize worse as of rustc 1.82.0 nightly.
+    #[allow(clippy::manual_clamp)]
+    fn clip_ref(v: i32) -> u8 {
+        const YUV_FIX2: i32 = 6;
+        (v >> YUV_FIX2).max(0).min(255) as u8
+    }
+
+    fn yuv_to_r_ref(y: u8, v: u8) -> u8 {
+        clip_ref(mulhi_ref(y, 19077) + mulhi_ref(v, 26149) - 14234)
+    }
+
+    fn yuv_to_g_ref(y: u8, u: u8, v: u8) -> u8 {
+        clip_ref(mulhi_ref(y, 19077) - mulhi_ref(u, 6419) - mulhi_ref(v, 13320) + 8708)
+    }
+
+    fn yuv_to_b_ref(y: u8, u: u8) -> u8 {
+        clip_ref(mulhi_ref(y, 19077) + mulhi_ref(u, 33050) - 17685)
+    }
+
+    // End of reference conversion functions
+
     #[test]
     fn test_fancy_grid() {
         #[rustfmt::skip]
@@ -563,20 +601,105 @@ mod tests {
             .zip(upsampled_u_buffer)
             .zip(upsampled_v_buffer)
         {
-            rgb_val[0] = yuv_to_r(y, v);
-            rgb_val[1] = yuv_to_g(y, u, v);
-            rgb_val[2] = yuv_to_b(y, u);
+            rgb_val[0] = yuv_to_r_ref(y, v);
+            rgb_val[1] = yuv_to_g_ref(y, u, v);
+            rgb_val[2] = yuv_to_b_ref(y, u);
         }
 
         assert_eq!(rgb_buffer, upsampled_rgb_buffer);
     }
 
     #[test]
+    fn yuv_to_rgb_matches_reference() {
+        for y in 0..=255 {
+            let rs: [u8; 256] = core::array::from_fn(|v| yuv_to_r_ref(y, v as u8));
+            for u in 0..=255 {
+                let b = yuv_to_b_ref(y, u);
+                for v in 0..=255 {
+                    let rgb = [rs[usize::from(v)], yuv_to_g_ref(y, u, v), b];
+                    assert_eq!(yuv_to_rgb(y, u, v), rgb, "y {y} u {u} v {v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fancy_upsampling_edges_and_rgba() {
+        for width in 1usize..=9 {
+            for height in 1usize..=4 {
+                let buffer_width = width.div_ceil(16) * 16;
+                let chroma_bw = buffer_width / 2;
+                let chroma_h = height.div_ceil(2);
+                let y: Vec<u8> = (0..height * buffer_width)
+                    .map(|i| ((i * 37 + 11) & 0xff) as u8)
+                    .collect();
+                let u: Vec<u8> = (0..chroma_h * chroma_bw)
+                    .map(|i| ((i * 53 + 29) & 0xff) as u8)
+                    .collect();
+                let v: Vec<u8> = (0..chroma_h * chroma_bw)
+                    .map(|i| ((i * 71 + 43) & 0xff) as u8)
+                    .collect();
+
+                let mut rgb = vec![0u8; width * height * 3];
+                let mut rgba = vec![0xa5u8; width * height * 4];
+                fill_rgb_buffer_fancy::<3>(&mut rgb, &y, &u, &v, width, height, buffer_width);
+                fill_rgb_buffer_fancy::<4>(&mut rgba, &y, &u, &v, width, height, buffer_width);
+
+                for row in 0..height {
+                    for col in 0..width {
+                        let yv = y[row * buffer_width + col];
+                        let (r0, r1) = if row == 0 || (row == height - 1 && height % 2 == 0) {
+                            (row / 2, row / 2)
+                        } else if row % 2 == 1 {
+                            (row / 2, row / 2 + 1)
+                        } else {
+                            (row / 2, row / 2 - 1)
+                        };
+                        let (c0, c1) = if col == 0 || (col == width - 1 && width % 2 == 0) {
+                            (col / 2, col / 2)
+                        } else if col % 2 == 1 {
+                            (col / 2, col / 2 + 1)
+                        } else {
+                            (col / 2, col / 2 - 1)
+                        };
+                        let uv = |plane: &[u8]| {
+                            get_fancy_chroma_value(
+                                plane[r0 * chroma_bw + c0],
+                                plane[r0 * chroma_bw + c1],
+                                plane[r1 * chroma_bw + c0],
+                                plane[r1 * chroma_bw + c1],
+                            )
+                        };
+                        let (uu, vv) = (uv(&u), uv(&v));
+                        let expected = [
+                            yuv_to_r_ref(yv, vv),
+                            yuv_to_g_ref(yv, uu, vv),
+                            yuv_to_b_ref(yv, uu),
+                        ];
+                        let p = row * width + col;
+                        assert_eq!(
+                            rgb[p * 3..p * 3 + 3],
+                            expected,
+                            "{width}x{height} ({col},{row})"
+                        );
+                        assert_eq!(
+                            rgba[p * 4..p * 4 + 3],
+                            expected,
+                            "{width}x{height} ({col},{row})"
+                        );
+                        assert_eq!(rgba[p * 4 + 3], 0xa5, "alpha clobbered");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_yuv_conversions() {
         let (y, u, v) = (203, 40, 42);
 
-        assert_eq!(yuv_to_r(y, v), 80);
-        assert_eq!(yuv_to_g(y, u, v), 255);
-        assert_eq!(yuv_to_b(y, u), 40);
+        assert_eq!(yuv_to_r_ref(y, v), 80);
+        assert_eq!(yuv_to_g_ref(y, u, v), 255);
+        assert_eq!(yuv_to_b_ref(y, u), 40);
     }
 }
