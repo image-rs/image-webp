@@ -172,7 +172,7 @@ mod tests {
 
     fn convert_buffer_for_decoding(buffer: &[u8]) -> Vec<[u8; 4]> {
         let mut new_buf = vec![[0u8; 4]; (buffer.len() + 3) / 4];
-        new_buf.as_mut_slice().as_flattened_mut()[..buffer.len()].copy_from_slice(buffer);
+        new_buf.as_flattened_mut()[..buffer.len()].copy_from_slice(buffer);
         new_buf
     }
 
