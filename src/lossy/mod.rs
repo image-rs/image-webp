@@ -312,7 +312,7 @@ impl<R: Read> Vp8Decoder<R> {
         let s = Segment::default();
         let token_probs = budget
             .as_ref()
-            .map(|budget| budget.reserve(std::mem::size_of::<TokenProbTreeNodes>()))
+            .map(|budget| budget.reserve(std::mem::size_of::<TokenProbTables>()))
             .transpose()?;
 
         Ok(Self {
@@ -1396,7 +1396,8 @@ mod tests {
         prefix_steps: usize,
         rng: &mut impl Rng,
     ) {
-        let mut fast_vp8 = Vp8Decoder::new(&[][..]);
+        let mut fast_vp8 =
+            Vp8Decoder::new(&[][..], None).expect("decoder without a memory budget is valid");
         let mut cold_dec = ArithmeticDecoder::new();
         assert!(fast_vp8.partitions[0].init(chunks.to_vec(), len).is_ok());
         assert!(cold_dec.init(chunks.to_vec(), len).is_ok());
@@ -1625,7 +1626,7 @@ mod memory_budget_tests {
             matches!(result, Err(crate::decoder::DecodingError::IoError(error)) if error.kind() == io::ErrorKind::PermissionDenied)
         );
         assert!(budget
-            .reserve(usize::MAX - std::mem::size_of::<super::TokenProbTreeNodes>())
+            .reserve(usize::MAX - std::mem::size_of::<super::TokenProbTables>())
             .is_ok());
         drop(decoder);
         assert!(budget.reserve(usize::MAX).is_ok());
