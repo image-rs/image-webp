@@ -90,15 +90,6 @@ const KEYFRAME_BPRED_MODE_NODES: [[[TreeNode; 9]; 10]; 10] = {
 const KEYFRAME_UV_MODE_NODES: [TreeNode; 3] =
     tree_nodes_from(KEYFRAME_UV_MODE_TREE, KEYFRAME_UV_MODE_PROBS);
 
-const PROB_DCT_CAT_SLICES: [&[Prob]; 6] = [
-    &[159],
-    &[165, 145],
-    &[173, 148, 140],
-    &[176, 155, 140, 135],
-    &[180, 157, 141, 134, 130],
-    &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129],
-];
-
 #[derive(Default, Clone, Copy)]
 struct MacroBlock {
     bpred: [IntraMode; 16],
@@ -847,7 +838,7 @@ impl<R: Read> Vp8Decoder<R> {
                             4 + usize::from(reader.fast_read_bit(p[10]))
                         };
                         let mut extra = 0i32;
-                        for &t in PROB_DCT_CAT_SLICES[cat] {
+                        for &t in PROB_DCT_CAT[cat] {
                             extra = (extra << 1) | i32::from(reader.fast_read_bit(t));
                         }
                         abs_value = i32::from(DCT_CAT_BASE[cat]) + extra;
@@ -912,7 +903,7 @@ impl<R: Read> Vp8Decoder<R> {
                 literal @ DCT_1..=DCT_4 => i16::from(literal),
                 category @ DCT_CAT1..=DCT_CAT6 => {
                     let mut extra = 0i16;
-                    for &t in PROB_DCT_CAT_SLICES[(category - DCT_CAT1) as usize] {
+                    for &t in PROB_DCT_CAT[(category - DCT_CAT1) as usize] {
                         let b = decoder.cold_read_bit(t).or_accumulate(&mut res);
                         extra = (extra << 1) | i16::from(b);
                     }
