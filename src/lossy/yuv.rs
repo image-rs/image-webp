@@ -169,17 +169,46 @@ fn fill_row_fancy_with_2_uv_rows<const BPP: usize>(
     }
 }
 
+/// Converts one YUV pixel to RGB using only 16-bit unsigned arithmetic.
+///
+/// This is an exact, vectorization-friendly rewrite of [`yuv_to_r`], [`yuv_to_g`], and
+/// [`yuv_to_b`]. Those functions use signed 32-bit intermediates and an arithmetic right
+/// shift for clipping, which prevents LLVM from auto-vectorizing the per-pixel loop. Here,
+/// every intermediate is a `u16` and negative values are clipped to zero with
+/// `saturating_sub` before the shift. The equivalence of the two implementations is checked
+/// exhaustively by `yuv_to_rgb_16_is_yuv_to_rgb` in the tests below.
 #[inline(always)]
 fn yuv_to_rgb_16(y: u8, u: u8, v: u8) -> [u8; 3] {
+    // Computes `(v as u32 * coeff as u32) >> 8` without widening to 32 bits.
+    //
+    // Splitting `coeff` into its high and low bytes gives:
+    //   (v * coeff) >> 8
+    // = (v * (coeff & !0xff) + v * (coeff & 0xff)) >> 8
+    // = v * (coeff >> 8) + ((v * (coeff & 0xff)) >> 8)
+    //
+    // For the coefficients used below, all results fit in a `u16` (the largest is below
+    // 33,000), and they match the non-negative results of the old signed `mulhi` exactly.
     #[inline(always)]
     fn mulhi(v: u8, coeff: u16) -> u16 {
         u16::from(v) * (coeff >> 8) + ((u16::from(v) * (coeff & 0xff)) >> 8)
     }
+
+    // The old `clip` computed `(v >> 6).max(0).min(255)` on an `i32`. For non-negative `v`,
+    // this is just a right shift and an upper clamp; negative values have already been
+    // clamped to zero by `saturating_sub` in the callers below.
     #[inline(always)]
     fn clip(v: u16) -> u8 {
         (v >> 6).min(255) as u8
     }
+
+    // These are libwebp's fixed-point YUV-to-RGB coefficients. The final result is scaled by
+    // 2^6, which is why `clip` shifts right by 6 and the offsets are subtracted before that.
     let y = mulhi(y, 19077);
+
+    // Each channel is a non-negative sum minus an offset. If the offset is larger, the old
+    // code produced a negative `i32` that `clip` mapped to zero; `saturating_sub` does the
+    // same directly on `u16`. The largest sums are below 52,000, so none of these additions
+    // can overflow `u16`.
     [
         clip((y + mulhi(v, 26149)).saturating_sub(14234)),
         clip((y + 8708).saturating_sub(mulhi(u, 6419) + mulhi(v, 13320))),
