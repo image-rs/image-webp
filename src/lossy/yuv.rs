@@ -164,7 +164,9 @@ fn clip(v: u16) -> u8 {
 
 /// Computes the chroma-dependent terms for 16-bit YUV-to-RGB conversion.
 ///
-/// Separating these terms lets callers converting multiple pixels that share the same
+/// The returned array is [R, G, B].
+///
+/// Separating these functions lets callers converting multiple pixels that share the same
 /// `u` and `v` values compute them only once.
 #[inline(always)]
 fn yuv_chroma(u: u8, v: u8) -> [u16; 3] {
@@ -189,15 +191,16 @@ fn yuv_to_rgb_with_chroma(y: u8, chroma: [u16; 3]) -> [u8; 3] {
     // These are libwebp's fixed-point YUV-to-RGB coefficients. The final result is scaled by
     // 2^6, which is why `clip` shifts right by 6 and the offsets are subtracted before that.
     let y = mulhi(y, 19077);
+    let [chroma_r, chroma_g, chroma_b] = chroma;
 
     // Each channel is a non-negative sum minus an offset. If the offset is larger, the
     // reference code produced a negative `i32` that `clip_ref` mapped to zero;
     // `saturating_sub` does the same directly on `u16`. The largest sums are below 52,000,
     // so none of these additions can overflow `u16`.
     [
-        clip((y + chroma[0]).saturating_sub(14234)),
-        clip((y + 8708).saturating_sub(chroma[1])),
-        clip((y + chroma[2]).saturating_sub(17685)),
+        clip((y + chroma_r).saturating_sub(14234)),
+        clip((y + 8708).saturating_sub(chroma_g)),
+        clip((y + chroma_b).saturating_sub(17685)),
     ]
 }
 
@@ -302,8 +305,7 @@ fn set_pixel_with_chroma(rgb: &mut [u8], y: u8, chroma: [u16; 3]) {
     rgb[2] = b;
 }
 
-/// Simple conversion, not currently used but could add a config to allow for using the simple
-#[allow(unused)]
+// implements the behavior of `dwebp -nofancy`
 pub(crate) fn fill_rgb_buffer_simple<const BPP: usize>(
     buffer: &mut [u8],
     y_buffer: &[u8],
@@ -512,8 +514,6 @@ mod tests {
         ((u32::from(v) * u32::from(coeff)) >> 8) as i32
     }
 
-    /// This function has been rewritten to encourage auto-vectorization.
-    ///
     /// Based on [src/dsp/yuv.h](https://github.com/webmproject/libwebp/blob/8534f53960befac04c9631e6e50d21dcb42dfeaf/src/dsp/yuv.h#L79)
     /// from the libwebp source.
     /// ```text
