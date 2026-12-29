@@ -51,7 +51,7 @@ struct State {
     bit_count: i32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct FastReader<'a> {
     chunks: &'a [[u8; 4]],
     state: State,
@@ -434,17 +434,12 @@ impl<'a> FastDecoder<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn reader(&self) -> FastReader<'a> {
-        self.reader
+    pub(crate) fn reader_mut(&mut self) -> &mut FastReader<'a> {
+        &mut self.reader
     }
 
     #[inline(always)]
-    pub(crate) fn commit_reader<T>(
-        mut self,
-        reader: FastReader<'a>,
-        value_if_not_past_eof: T,
-    ) -> Option<T> {
-        self.reader = reader;
+    pub(crate) fn commit<T>(self, value_if_not_past_eof: T) -> Option<T> {
         self.commit_if_valid(value_if_not_past_eof)
     }
 }

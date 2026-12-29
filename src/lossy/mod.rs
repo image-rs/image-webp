@@ -780,8 +780,8 @@ impl<R: Read> Vp8Decoder<R> {
         let first = usize::from(plane == Plane::YCoeff1);
         let probs = &self.token_probs[plane as usize];
         let decoder = &mut self.partitions[p];
-        let fast = decoder.fast();
-        let mut reader = fast.reader();
+        let mut fast = decoder.fast();
+        let reader = fast.reader_mut();
         let mut complexity = initial_complexity;
         let mut has_coefficients = false;
 
@@ -855,7 +855,7 @@ impl<R: Read> Vp8Decoder<R> {
             }
         }
 
-        if let Some(has_coefficients) = fast.commit_reader(reader, has_coefficients) {
+        if let Some(has_coefficients) = fast.commit(has_coefficients) {
             return Ok(has_coefficients);
         }
 
