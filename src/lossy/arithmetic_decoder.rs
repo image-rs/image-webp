@@ -35,7 +35,7 @@ impl<T: Default> BitResult<T> {
     }
 }
 
-#[cfg_attr(test, derive(Debug))]
+#[derive(Debug)]
 pub(crate) struct ArithmeticDecoder {
     chunks: Box<[[u8; 4]]>,
     state: State,
@@ -43,8 +43,7 @@ pub(crate) struct ArithmeticDecoder {
     final_bytes_remaining: i8,
 }
 
-#[cfg_attr(test, derive(Debug))]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct State {
     chunk_index: usize,
     value: u64,
@@ -52,14 +51,13 @@ struct State {
     bit_count: i32,
 }
 
-#[cfg_attr(test, derive(Debug))]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct FastReader<'a> {
     chunks: &'a [[u8; 4]],
     state: State,
 }
 
-#[cfg_attr(test, derive(Debug))]
+#[derive(Debug)]
 pub(crate) struct FastDecoder<'a> {
     reader: FastReader<'a>,
     save_state: &'a mut State,
