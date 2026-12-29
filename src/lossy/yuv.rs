@@ -166,8 +166,10 @@ fn clip(v: u16) -> u8 {
 ///
 /// The returned array is [R, G, B].
 ///
-/// Separating these functions lets callers converting multiple pixels that share the same
-/// `u` and `v` values compute them only once.
+/// The coefficients are libwebp's fixed-point  YUV-to-RGB coefficients.
+///
+/// Separating the chroma computation lets callers converting multiple pixels that
+/// share the same `u` and `v` (chroma) values compute them only once.
 #[inline(always)]
 fn yuv_chroma(u: u8, v: u8) -> [u16; 3] {
     [
@@ -188,8 +190,9 @@ fn yuv_chroma(u: u8, v: u8) -> [u16; 3] {
 /// exhaustively by `yuv_to_rgb_matches_reference` in the tests below.
 #[inline(always)]
 fn yuv_to_rgb_with_chroma(y: u8, chroma: [u16; 3]) -> [u8; 3] {
-    // These are libwebp's fixed-point YUV-to-RGB coefficients. The final result is scaled by
-    // 2^6, which is why `clip` shifts right by 6 and the offsets are subtracted before that.
+    // 19077 is libwebp's fixed-point coefficient for luma.
+    // The final result is scaled by 2^6, which is why `clip` shifts right by 6
+    // and the offsets below are subtracted before that shift.
     let y = mulhi(y, 19077);
     let [chroma_r, chroma_g, chroma_b] = chroma;
 
