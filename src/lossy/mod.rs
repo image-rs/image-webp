@@ -865,6 +865,9 @@ impl<R: Read> Vp8Decoder<R> {
         Self::read_coefficients_cold(decoder, probs, block, first, initial_complexity, dcq, acq)
     }
 
+    /// Cold fallback for `read_coefficients`: walks the RFC 6386 DCT token tree directly with
+    /// `cold_read_bit`, so each bit is checked for partition EOF. Used after the fast transaction
+    /// rolls back near EOF or on a corrupt overflow state.
     #[cold]
     #[inline(never)]
     fn read_coefficients_cold(
@@ -882,6 +885,14 @@ impl<R: Read> Vp8Decoder<R> {
 
         for i in first..16usize {
             let p = &probs[COEFF_BANDS[i] as usize][complexity];
+            // `DCT_TOKEN_TREE` stores two branches per node: `[2 * node]` is taken for bit 0
+            // and `[2 * node + 1]` for bit 1. A positive branch is `2 * child_node` (so it can
+            // be used directly as the next flat offset `idx`); a non-positive branch is the
+            // negative of a terminal token value.
+            //
+            // `idx` is that flat offset, so `idx >> 1` is the node's probability index.
+            // Starting at offset 2 skips the root EOB decision when `skip` is set (after
+            // `DCT_0`), forcing the next coefficient to be non-EOB.
             let mut idx = if skip { 2usize } else { 0usize };
             let token = loop {
                 let b = decoder.cold_read_bit(p[idx >> 1]).or_accumulate(&mut res);
