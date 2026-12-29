@@ -105,6 +105,10 @@ pub(crate) fn fill_rgb_buffer_fancy<const BPP: usize>(
         .step_by(chroma_buffer_width);
 
     if height > 2 {
+        // The first half holds the interpolated U components, the second half the interpolated V components.
+        // They are allocated as one Vec for efficiency (only one allocation) even though they are 2 Vecs logically.
+        // That is why it is `2 * width` long.
+        // This allocation and zero-initialization is done once per image/frame and does not show up on the profiler.
         let mut upsampled = vec![0; 2 * width];
 
         for (((row_buffer, y_rows), u_rows), v_rows) in (&mut main_row_chunks)
