@@ -43,7 +43,7 @@ pub(crate) struct ArithmeticDecoder {
     final_bytes_remaining: i8,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct State {
     chunk_index: usize,
     value: u64,
@@ -237,7 +237,7 @@ impl ArithmeticDecoder {
         FastDecoder {
             reader: FastReader {
                 chunks: &self.chunks,
-                state: self.state,
+                state: self.state.clone(),
             },
             save_state: &mut self.state,
         }
@@ -482,7 +482,7 @@ impl FastReader<'_> {
             mut value,
             mut range,
             mut bit_count,
-        } = self.state;
+        } = self.state.clone();
 
         debug_assert!((0..=56).contains(&bit_count));
         debug_assert!((128..=255).contains(&range));
@@ -531,7 +531,7 @@ impl FastReader<'_> {
             mut value,
             mut range,
             mut bit_count,
-        } = self.state;
+        } = self.state.clone();
 
         debug_assert!((0..=56).contains(&bit_count));
         debug_assert!((128..=if ALLOW_RANGE_255 { 255 } else { 254 }).contains(&range));
