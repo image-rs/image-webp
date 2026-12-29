@@ -1246,19 +1246,13 @@ fn set_chroma_border(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::prelude::*;
 
-    fn make_test_chunks(len: usize, case: usize, state: &mut u64) -> Vec<[u8; 4]> {
+    fn make_test_chunks(len: usize, case: usize, rng: &mut impl Rng) -> Vec<[u8; 4]> {
         let bytes: Vec<u8> = match case {
             0 => vec![0xFF; len],
             1 => vec![0x00; len],
-            _ => (0..len)
-                .map(|_| {
-                    *state = state
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    (*state >> 33) as u8
-                })
-                .collect(),
+            _ => (0..len).map(|_| rng.gen()).collect(),
         };
         bytes
             .chunks(4)
@@ -1270,57 +1264,119 @@ mod tests {
             .collect()
     }
 
+    fn assert_fast_matches_cold(
+        chunks: &[[u8; 4]],
+        len: usize,
+        plane: Plane,
+        plane_idx: usize,
+        complexity: usize,
+        prefix_steps: usize,
+        rng: &mut impl Rng,
+    ) {
+        let mut fast_vp8 = Vp8Decoder::new(&[][..]);
+        let mut cold_dec = ArithmeticDecoder::new();
+        assert!(fast_vp8.partitions[0].init(chunks.to_vec(), len).is_ok());
+        assert!(cold_dec.init(chunks.to_vec(), len).is_ok());
+
+        // Advance both decoders with identical cold reads to create mid-stream states with
+        // varied range, bit_count, chunk_index, and remaining final bytes.
+        for _ in 0..prefix_steps {
+            let prob = rng.gen_range(1..=255);
+            let mut rf = fast_vp8.partitions[0].start_accumulated_result();
+            let mut rc = cold_dec.start_accumulated_result();
+            let bf = fast_vp8.partitions[0]
+                .cold_read_bit(prob)
+                .or_accumulate(&mut rf);
+            let bc = cold_dec.cold_read_bit(prob).or_accumulate(&mut rc);
+            match (fast_vp8.partitions[0].check(rf, bf), cold_dec.check(rc, bc)) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b),
+                (Err(_), Err(_)) => return,
+                _ => panic!("prefix read parity diverged"),
+            }
+        }
+
+        let plane_probs = &COEFF_PROBS[plane_idx];
+        let first = usize::from(plane == Plane::YCoeff1);
+        let mut fast_block = [0i32; 16];
+        let mut cold_block = [0i32; 16];
+        if first == 1 {
+            fast_block[0] = 777;
+            cold_block[0] = 777;
+        }
+
+        let r_fast = fast_vp8.read_coefficients(&mut fast_block, 0, plane, complexity, 17, 23);
+        let r_cold = Vp8Decoder::<&[u8]>::read_coefficients_cold(
+            &mut cold_dec,
+            plane_probs,
+            &mut cold_block,
+            first,
+            complexity,
+            17,
+            23,
+        );
+        assert_eq!(
+            r_fast.is_ok(),
+            r_cold.is_ok(),
+            "len={len} plane={plane_idx} complexity={complexity} prefix={prefix_steps}"
+        );
+        if let (Ok(hf), Ok(hc)) = (r_fast, r_cold) {
+            assert_eq!(hf, hc);
+            assert_eq!(fast_block, cold_block);
+            for _ in 0..4 {
+                let prob = rng.gen_range(1..=255);
+                let mut rf = fast_vp8.partitions[0].start_accumulated_result();
+                let mut rc = cold_dec.start_accumulated_result();
+                let bf = fast_vp8.partitions[0]
+                    .read_bool(prob)
+                    .or_accumulate(&mut rf);
+                let bc = cold_dec.read_bool(prob).or_accumulate(&mut rc);
+                assert_eq!(
+                    fast_vp8.partitions[0].check(rf, bf).ok(),
+                    cold_dec.check(rc, bc).ok()
+                );
+            }
+        }
+    }
+
     #[test]
     fn vp8_fast_coefficients_match_cold() {
-        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut rng = StdRng::seed_from_u64(0x517c_c1b7_2722_0a95);
         let lengths = [2usize, 3, 4, 5, 7, 8, 12, 32, 64];
         let planes = [Plane::YCoeff1, Plane::Y2, Plane::Chroma, Plane::YCoeff0];
         for &len in &lengths {
             for case in 0..8 {
-                let chunks = make_test_chunks(len, case, &mut state);
+                let chunks = make_test_chunks(len, case, &mut rng);
                 for (plane_idx, &plane) in planes.iter().enumerate() {
-                    let plane_probs = &COEFF_PROBS[plane_idx];
-                    let first = usize::from(plane == Plane::YCoeff1);
                     let complexity = (case + plane_idx) % 3;
-                    let mut fast_vp8 = Vp8Decoder::new(&[][..]);
-                    let mut cold_dec = ArithmeticDecoder::new();
-                    let _ = fast_vp8.partitions[0].init(chunks.clone(), len);
-                    let _ = cold_dec.init(chunks.clone(), len);
-
-                    let mut fast_block = [0i32; 16];
-                    let mut cold_block = [0i32; 16];
-                    if first == 1 {
-                        fast_block[0] = 777;
-                        cold_block[0] = 777;
-                    }
-
-                    let r_fast =
-                        fast_vp8.read_coefficients(&mut fast_block, 0, plane, complexity, 17, 23);
-                    let r_cold = Vp8Decoder::<&[u8]>::read_coefficients_cold(
-                        &mut cold_dec,
-                        plane_probs,
-                        &mut cold_block,
-                        first,
-                        complexity,
-                        17,
-                        23,
+                    assert_fast_matches_cold(
+                        &chunks, len, plane, plane_idx, complexity, 0, &mut rng,
                     );
-                    assert_eq!(
-                        r_fast.is_ok(),
-                        r_cold.is_ok(),
-                        "len={len} case={case} plane={plane_idx}"
-                    );
-                    if let (Ok(hf), Ok(hc)) = (r_fast, r_cold) {
-                        assert_eq!(hf, hc);
-                        assert_eq!(fast_block, cold_block);
-                        let mut rf = fast_vp8.partitions[0].start_accumulated_result();
-                        let mut rc = cold_dec.start_accumulated_result();
-                        let bf = fast_vp8.partitions[0].read_bool(128).or_accumulate(&mut rf);
-                        let bc = cold_dec.read_bool(128).or_accumulate(&mut rc);
-                        assert_eq!(
-                            fast_vp8.partitions[0].check(rf, bf).ok(),
-                            cold_dec.check(rc, bc).ok()
-                        );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vp8_fast_coefficients_match_cold_mid_stream() {
+        let mut rng = StdRng::seed_from_u64(0x243f_6a88_85a3_08d3);
+        let lengths = [4usize, 5, 7, 8, 12, 32, 64];
+        let planes = [Plane::YCoeff1, Plane::Y2, Plane::Chroma, Plane::YCoeff0];
+        for &len in &lengths {
+            for case in 0..4 {
+                let chunks = make_test_chunks(len, case, &mut rng);
+                for prefix_steps in [1usize, 2, 3, 5, 8, 13, 21] {
+                    for (plane_idx, &plane) in planes.iter().enumerate() {
+                        for complexity in 0..3 {
+                            assert_fast_matches_cold(
+                                &chunks,
+                                len,
+                                plane,
+                                plane_idx,
+                                complexity,
+                                prefix_steps,
+                                &mut rng,
+                            );
+                        }
                     }
                 }
             }
