@@ -567,10 +567,7 @@ impl<W: Write> Vp8Encoder<W> {
                         1 << (category - DCT_CAT1)
                     };
 
-                    for &prob in category_probs.iter() {
-                        if prob == 0 {
-                            break;
-                        }
+                    for &prob in category_probs {
                         let extra_bool = extra & mask > 0;
                         encoder.write_bool(extra_bool, prob);
                         mask >>= 1;
