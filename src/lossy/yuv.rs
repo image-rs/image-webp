@@ -55,21 +55,6 @@ fn clip(v: i32) -> u8 {
     (v >> YUV_FIX2).max(0).min(255) as u8
 }
 
-#[inline(always)]
-fn yuv_to_r(y: u8, v: u8) -> u8 {
-    clip(mulhi(y, 19077) + mulhi(v, 26149) - 14234)
-}
-
-#[inline(always)]
-fn yuv_to_g(y: u8, u: u8, v: u8) -> u8 {
-    clip(mulhi(y, 19077) - mulhi(u, 6419) - mulhi(v, 13320) + 8708)
-}
-
-#[inline(always)]
-fn yuv_to_b(y: u8, u: u8) -> u8 {
-    clip(mulhi(y, 19077) + mulhi(u, 33050) - 17685)
-}
-
 /// Fills an rgb buffer with the image from the yuv buffers
 /// Size of the buffer is assumed to be correct
 /// BPP is short for bytes per pixel, allows both rgb and rgba to be decoded
@@ -180,10 +165,7 @@ fn fill_row_fancy_with_2_uv_rows<const BPP: usize>(
         .zip(u_upsampled.iter())
         .zip(v_upsampled.iter())
     {
-        let [r, g, b] = yuv_to_rgb_16(y, u, v);
-        rgb[0] = r;
-        rgb[1] = g;
-        rgb[2] = b;
+        set_pixel(rgb, y, u, v);
     }
 }
 
@@ -284,11 +266,12 @@ fn get_fancy_chroma_value(main: u8, secondary1: u8, secondary2: u8, tertiary: u8
     ((9 * val0 + 3 * val1 + 3 * val2 + val3 + 8) / 16) as u8
 }
 
-#[inline]
+#[inline(always)]
 fn set_pixel(rgb: &mut [u8], y: u8, u: u8, v: u8) {
-    rgb[0] = yuv_to_r(y, v);
-    rgb[1] = yuv_to_g(y, u, v);
-    rgb[2] = yuv_to_b(y, u);
+    let [r, g, b] = yuv_to_rgb_16(y, u, v);
+    rgb[0] = r;
+    rgb[1] = g;
+    rgb[2] = b;
 }
 
 /// Simple conversion, not currently used but could add a config to allow for using the simple
@@ -517,6 +500,20 @@ fn rgb_to_v_raw(rgb: &[u8]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Conversion functions ported from libwebp,
+    // used as a reference for our optimized codepath
+    fn yuv_to_r(y: u8, v: u8) -> u8 {
+        clip(mulhi(y, 19077) + mulhi(v, 26149) - 14234)
+    }
+
+    fn yuv_to_g(y: u8, u: u8, v: u8) -> u8 {
+        clip(mulhi(y, 19077) - mulhi(u, 6419) - mulhi(v, 13320) + 8708)
+    }
+
+    fn yuv_to_b(y: u8, u: u8) -> u8 {
+        clip(mulhi(y, 19077) + mulhi(u, 33050) - 17685)
+    }
 
     #[test]
     fn test_fancy_grid() {
