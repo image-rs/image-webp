@@ -615,6 +615,35 @@ fn color_transform_delta(t: i8, c: i8) -> u32 {
     (i32::from(t) * i32::from(c)) as u32 >> 5
 }
 
+#[cfg(test)]
+mod tests {
+    use super::apply_subtract_green_transform;
+
+    #[test]
+    fn subtract_green_matches_reference_exhaustively() {
+        // Each output channel depends only on its input byte and the green byte:
+        // red' = red + green, blue' = blue + green, green and alpha are unchanged.
+        // Covering every green/red and green/blue byte pair (and every alpha value)
+        // therefore checks all possible per-pixel outcomes without iterating 2^32 pixels.
+        let mut data = Vec::with_capacity(256 * 256 * 4);
+        for green in 0u16..256 {
+            for value in 0u16..256 {
+                let (green, value) = (green as u8, value as u8);
+                data.extend_from_slice(&[value, green, value, value]);
+            }
+        }
+
+        let mut expected = data.clone();
+        for pixel in expected.chunks_exact_mut(4) {
+            pixel[0] = pixel[0].wrapping_add(pixel[1]);
+            pixel[2] = pixel[2].wrapping_add(pixel[1]);
+        }
+
+        apply_subtract_green_transform(&mut data);
+        assert_eq!(data, expected);
+    }
+}
+
 #[cfg(all(test, feature = "_benchmarks"))]
 mod benches {
     use rand::Rng;
