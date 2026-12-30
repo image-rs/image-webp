@@ -10,13 +10,6 @@ pub(crate) const LUMA_BLOCK_SIZE: usize = (1 + 16 + 4) * (1 + 16);
 pub(crate) const LUMA_STRIDE: usize = 1 + 16 + 4;
 
 /// Creates a luma block with border used for luma prediction
-#[cfg_attr(
-    all(
-        feature = "multiversion",
-        any(target_arch = "x86", target_arch = "x86_64")
-    ),
-    multiversion::multiversion(targets = "simd")
-)]
 pub(crate) fn create_border_luma(
     mbx: usize,
     mby: usize,
@@ -137,13 +130,6 @@ pub(crate) fn create_border_chroma(
 //
 // Clippy suggests the clamp method, but it seems to optimize worse as of rustc 1.82.0 nightly.
 #[allow(clippy::manual_clamp)]
-#[cfg_attr(
-    all(
-        feature = "multiversion",
-        any(target_arch = "x86", target_arch = "x86_64")
-    ),
-    multiversion::multiversion(targets = "simd")
-)]
 pub(crate) fn add_residue(
     pblock: &mut [u8],
     rblock: &[i32; 16],
