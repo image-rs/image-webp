@@ -378,15 +378,8 @@ pub(crate) fn apply_color_transform(
                 // Load the whole pixel as a u32 so LLVM can vectorize over contiguous
                 // 32-bit pixel loads instead of gathering individual channels.
                 let pixel_u32 = u32::from_le_bytes(pixel.try_into().unwrap());
-                let green = ((pixel_u32 >> 8) as u8) as i8;
-
-                let red =
-                    (pixel_u32 as u8).wrapping_add(color_transform_delta(green_to_red, green));
-                let blue = ((pixel_u32 >> 16) as u8)
-                    .wrapping_add(color_transform_delta(green_to_blue, green))
-                    .wrapping_add(color_transform_delta(red_to_blue, red as i8));
-
-                let result = (pixel_u32 & 0xff00_ff00) | u32::from(red) | (u32::from(blue) << 16);
+                let result =
+                    color_transform_pixel(pixel_u32, green_to_red, green_to_blue, red_to_blue);
                 pixel.copy_from_slice(&result.to_le_bytes());
             }
         }
@@ -607,8 +600,29 @@ fn clamp_add_subtract_half(a: i16, b: i16) -> u8 {
 }
 
 /// Does color transform on 2 numbers
-fn color_transform_delta(t: i8, c: i8) -> u8 {
-    ((i16::from(t) * i16::from(c)) >> 5) as u8
+#[inline(always)]
+fn color_transform_delta(t: i16, c: i16) -> i16 {
+    (t * c) >> 5
+}
+
+#[inline(always)]
+fn color_transform_pixel(pixel: u32, green_to_red: i8, green_to_blue: i8, red_to_blue: i8) -> u32 {
+    // Split RGBA into (R, G) and (B, A) 16-bit words. Keeping the channels in
+    // 16-bit lanes lets the compiler autovectorize with 16-bit multiplies and
+    // avoids widening to 32-bit lanes.
+    let low = pixel as u16;
+    let high = (pixel >> 16) as u16;
+    let green = (low as i16) >> 8;
+
+    let red = (low & 0xff) as i16 + color_transform_delta(i16::from(green_to_red), green);
+    let red_signed = red as i8 as i16;
+    let blue = (high & 0xff) as i16
+        + color_transform_delta(i16::from(green_to_blue), green)
+        + color_transform_delta(i16::from(red_to_blue), red_signed);
+
+    let low_out = (low & 0xff00) | (red as u8 as u16);
+    let high_out = (high & 0xff00) | (blue as u8 as u16);
+    u32::from(low_out) | (u32::from(high_out) << 16)
 }
 
 #[cfg(all(test, feature = "_benchmarks"))]
