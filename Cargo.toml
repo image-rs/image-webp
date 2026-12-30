@@ -27,4 +27,4 @@ webp = "0.3.0"
 
 [features]
 _benchmarks = []
-multiversion = ["dep:multiversion"]
+simd = ["dep:multiversion"]

@@ -120,7 +120,7 @@ pub(crate) fn fill_rgb_buffer_fancy<const BPP: usize>(
 /// Fills a row with the fancy interpolation as detailed
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -222,7 +222,7 @@ fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
 
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -246,7 +246,7 @@ fn upsample_chroma_row(upsampled: &mut [u8], row_1: &[u8], row_2: &[u8]) {
 
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -363,7 +363,7 @@ pub(crate) fn fill_rgb_buffer_simple<const BPP: usize>(
 
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")

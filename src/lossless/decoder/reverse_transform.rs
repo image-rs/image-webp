@@ -82,7 +82,7 @@ pub fn apply_predictor_transform_0(image_data: &mut [u8], range: Range<usize>, _
 }
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -121,7 +121,7 @@ pub fn apply_predictor_transform_4(image_data: &mut [u8], range: Range<usize>, w
 }
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -158,7 +158,7 @@ pub fn apply_predictor_transform_6(image_data: &mut [u8], range: Range<usize>, w
 }
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -221,7 +221,7 @@ pub fn apply_predictor_transform_9(image_data: &mut [u8], range: Range<usize>, w
 }
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -251,7 +251,7 @@ pub fn apply_predictor_transform_10(image_data: &mut [u8], range: Range<usize>, 
 }
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -316,7 +316,7 @@ pub fn apply_predictor_transform_11(image_data: &mut [u8], range: Range<usize>, 
 }
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -360,7 +360,7 @@ pub fn apply_predictor_transform_12(image_data: &mut [u8], range: Range<usize>, 
 }
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -401,7 +401,7 @@ pub fn apply_predictor_transform_13(image_data: &mut [u8], range: Range<usize>, 
 
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -448,7 +448,7 @@ pub(crate) fn apply_color_transform(
 
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -462,7 +462,7 @@ pub(crate) fn apply_subtract_green_transform(image_data: &mut [u8]) {
 
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
@@ -530,7 +530,7 @@ pub(crate) fn apply_color_indexing_transform(
 // Helper function with const generics for W_BITS and EXP_ENTRY_SIZE
 #[cfg_attr(
     all(
-        feature = "multiversion",
+        feature = "simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ),
     multiversion::multiversion(targets = "simd")
