@@ -128,7 +128,7 @@ pub(crate) fn composite_frame(
     }
 }
 
-// Plain per-pixel equivalent is `tests::apply_alpha_reference`.
+/// Applies the alpha plane from an `ALPH` chunk to an RGBA image
 pub(crate) fn apply_alpha_channel(
     rgba: &mut [u8],
     width: usize,
