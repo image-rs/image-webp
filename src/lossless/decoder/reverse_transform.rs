@@ -392,8 +392,14 @@ pub(crate) fn apply_color_transform(
 
 pub(crate) fn apply_subtract_green_transform(image_data: &mut [u8]) {
     for pixel in image_data.chunks_exact_mut(4) {
-        pixel[0] = pixel[0].wrapping_add(pixel[1]);
-        pixel[2] = pixel[2].wrapping_add(pixel[1]);
+        // Operate on whole 32-bit RGBA pixels so LLVM sees contiguous vector loads/stores.
+        // Add green to red and blue simultaneously via SWAR, masking out carry bits.
+        let pixel_u32 = u32::from_le_bytes(pixel.try_into().unwrap());
+        let green = (pixel_u32 >> 8) & 0xff;
+        let add = green | (green << 16);
+        let red_blue = (pixel_u32 & 0x00ff_00ff).wrapping_add(add) & 0x00ff_00ff;
+        let result = (pixel_u32 & 0xff00_ff00) | red_blue;
+        pixel.copy_from_slice(&result.to_le_bytes());
     }
 }
 
