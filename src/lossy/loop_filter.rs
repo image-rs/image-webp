@@ -64,10 +64,7 @@ fn high_edge_variance(threshold: u8, p1: u8, p0: u8, q0: u8, q1: u8) -> bool {
 ///
 /// Affects 4 pixels on an edge(2 each side)
 #[cfg_attr(
-    all(
-        feature = "simd",
-        any(target_arch = "x86", target_arch = "x86_64")
-    ),
+    all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")),
     multiversion::multiversion(targets = "simd")
 )]
 pub(crate) fn simple_filter(edge_limit: u8, edge: &mut Edge) {
@@ -91,10 +88,7 @@ pub(crate) fn simple_filter(edge_limit: u8, edge: &mut Edge) {
 ///
 /// Filters on the edges between subblocks inside a macroblock
 #[cfg_attr(
-    all(
-        feature = "simd",
-        any(target_arch = "x86", target_arch = "x86_64")
-    ),
+    all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")),
     multiversion::multiversion(targets = "simd")
 )]
 pub(crate) fn subblock_filter(
@@ -131,10 +125,7 @@ pub(crate) fn subblock_filter(
 ///
 /// Filters on the edges between macroblocks
 #[cfg_attr(
-    all(
-        feature = "simd",
-        any(target_arch = "x86", target_arch = "x86_64")
-    ),
+    all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")),
     multiversion::multiversion(targets = "simd")
 )]
 pub(crate) fn macroblock_filter(

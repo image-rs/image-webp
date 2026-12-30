@@ -157,10 +157,7 @@ fn avg2(this: u8, right: u8) -> u8 {
 }
 
 #[cfg_attr(
-    all(
-        feature = "simd",
-        any(target_arch = "x86", target_arch = "x86_64")
-    ),
+    all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")),
     multiversion::multiversion(targets = "simd")
 )]
 pub(crate) fn predict_4x4(ws: &mut [u8], stride: usize, modes: &[IntraMode], resdata: &[i32]) {
