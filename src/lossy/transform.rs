@@ -12,23 +12,23 @@ pub(crate) fn idct4x4(block: &mut [i32]) {
 
     // Vertical pass. The reference implementation in RFC 6386 section 14.4 stores the
     // coefficients and intermediate results as 16-bit integers, but performs all arithmetic
-    // in a C `int` (32-bit). We use wrapping i32 operations so malformed inputs cannot panic.
+    // in a C `int` (32-bit).
     for i in 0usize..4 {
-        let a1 = block[i].wrapping_add(block[8 + i]);
-        let b1 = block[i].wrapping_sub(block[8 + i]);
+        let a1 = block[i] + block[8 + i];
+        let b1 = block[i] - block[8 + i];
 
-        let t1 = block[4 + i].wrapping_mul(CONST2) >> 16;
-        let t2 = block[12 + i].wrapping_add(block[12 + i].wrapping_mul(CONST1) >> 16);
-        let c1 = t1.wrapping_sub(t2);
+        let t1 = (block[4 + i] * CONST2) >> 16;
+        let t2 = block[12 + i] + ((block[12 + i] * CONST1) >> 16);
+        let c1 = t1 - t2;
 
-        let t1 = block[4 + i].wrapping_add(block[4 + i].wrapping_mul(CONST1) >> 16);
-        let t2 = block[12 + i].wrapping_mul(CONST2) >> 16;
-        let d1 = t1.wrapping_add(t2);
+        let t1 = block[4 + i] + ((block[4 + i] * CONST1) >> 16);
+        let t2 = (block[12 + i] * CONST2) >> 16;
+        let d1 = t1 + t2;
 
-        tmp[i] = a1.wrapping_add(d1);
-        tmp[4 + i] = b1.wrapping_add(c1);
-        tmp[12 + i] = a1.wrapping_sub(d1);
-        tmp[8 + i] = b1.wrapping_sub(c1);
+        tmp[i] = a1 + d1;
+        tmp[4 + i] = b1 + c1;
+        tmp[12 + i] = a1 - d1;
+        tmp[8 + i] = b1 - c1;
     }
 
     idct4x4_horizontal(&tmp, block);
@@ -39,21 +39,21 @@ pub(crate) fn idct4x4(block: &mut [i32]) {
 #[inline(never)]
 fn idct4x4_horizontal(tmp: &[i32; 16], block: &mut [i32; 16]) {
     for i in 0usize..4 {
-        let a1 = tmp[4 * i].wrapping_add(tmp[4 * i + 2]);
-        let b1 = tmp[4 * i].wrapping_sub(tmp[4 * i + 2]);
+        let a1 = tmp[4 * i] + tmp[4 * i + 2];
+        let b1 = tmp[4 * i] - tmp[4 * i + 2];
 
-        let t1 = tmp[4 * i + 1].wrapping_mul(CONST2) >> 16;
-        let t2 = tmp[4 * i + 3].wrapping_add(tmp[4 * i + 3].wrapping_mul(CONST1) >> 16);
-        let c1 = t1.wrapping_sub(t2);
+        let t1 = (tmp[4 * i + 1] * CONST2) >> 16;
+        let t2 = tmp[4 * i + 3] + ((tmp[4 * i + 3] * CONST1) >> 16);
+        let c1 = t1 - t2;
 
-        let t1 = tmp[4 * i + 1].wrapping_add(tmp[4 * i + 1].wrapping_mul(CONST1) >> 16);
-        let t2 = tmp[4 * i + 3].wrapping_mul(CONST2) >> 16;
-        let d1 = t1.wrapping_add(t2);
+        let t1 = tmp[4 * i + 1] + ((tmp[4 * i + 1] * CONST1) >> 16);
+        let t2 = (tmp[4 * i + 3] * CONST2) >> 16;
+        let d1 = t1 + t2;
 
-        block[4 * i] = a1.wrapping_add(d1).wrapping_add(4) >> 3;
-        block[4 * i + 3] = a1.wrapping_sub(d1).wrapping_add(4) >> 3;
-        block[4 * i + 1] = b1.wrapping_add(c1).wrapping_add(4) >> 3;
-        block[4 * i + 2] = b1.wrapping_sub(c1).wrapping_add(4) >> 3;
+        block[4 * i] = (a1 + d1 + 4) >> 3;
+        block[4 * i + 3] = (a1 - d1 + 4) >> 3;
+        block[4 * i + 1] = (b1 + c1 + 4) >> 3;
+        block[4 * i + 2] = (b1 - c1 + 4) >> 3;
     }
 }
 
