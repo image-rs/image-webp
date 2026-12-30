@@ -370,21 +370,24 @@ pub(crate) fn apply_color_transform(
             .chunks_mut(4 << size_bits)
             .zip(row_tf_data.chunks_exact(4))
         {
-            let red_to_blue = transform[0];
-            let green_to_blue = transform[1];
-            let green_to_red = transform[2];
+            let red_to_blue = transform[0] as i8;
+            let green_to_blue = transform[1] as i8;
+            let green_to_red = transform[2] as i8;
 
             for pixel in block.chunks_exact_mut(4) {
-                let green = u32::from(pixel[1]);
-                let mut temp_red = u32::from(pixel[0]);
-                let mut temp_blue = u32::from(pixel[2]);
+                // Load the whole pixel as a u32 so LLVM can vectorize over contiguous
+                // 32-bit pixel loads instead of gathering individual channels.
+                let pixel_u32 = u32::from_le_bytes(pixel.try_into().unwrap());
+                let green = ((pixel_u32 >> 8) as u8) as i8;
 
-                temp_red += color_transform_delta(green_to_red as i8, green as i8);
-                temp_blue += color_transform_delta(green_to_blue as i8, green as i8);
-                temp_blue += color_transform_delta(red_to_blue as i8, temp_red as i8);
+                let red =
+                    (pixel_u32 as u8).wrapping_add(color_transform_delta(green_to_red, green));
+                let blue = ((pixel_u32 >> 16) as u8)
+                    .wrapping_add(color_transform_delta(green_to_blue, green))
+                    .wrapping_add(color_transform_delta(red_to_blue, red as i8));
 
-                pixel[0] = (temp_red & 0xff) as u8;
-                pixel[2] = (temp_blue & 0xff) as u8;
+                let result = (pixel_u32 & 0xff00_ff00) | u32::from(red) | (u32::from(blue) << 16);
+                pixel.copy_from_slice(&result.to_le_bytes());
             }
         }
     }
@@ -604,8 +607,8 @@ fn clamp_add_subtract_half(a: i16, b: i16) -> u8 {
 }
 
 /// Does color transform on 2 numbers
-fn color_transform_delta(t: i8, c: i8) -> u32 {
-    (i32::from(t) * i32::from(c)) as u32 >> 5
+fn color_transform_delta(t: i8, c: i8) -> u8 {
+    ((i16::from(t) * i16::from(c)) >> 5) as u8
 }
 
 #[cfg(all(test, feature = "_benchmarks"))]
