@@ -1,52 +1,59 @@
 /// 16 bit fixed point version of cos(PI/8) * sqrt(2) - 1
-const CONST1: i64 = 20091;
+const CONST1: i32 = 20091;
 /// 16 bit fixed point version of sin(PI/8) * sqrt(2)
-const CONST2: i64 = 35468;
+const CONST2: i32 = 35468;
 
 // inverse discrete cosine transform, used in decoding
 pub(crate) fn idct4x4(block: &mut [i32]) {
-    // The intermediate results may overflow the types, so we stretch the type.
-    fn fetch(block: &[i32], idx: usize) -> i64 {
-        i64::from(block[idx])
-    }
-
     // Perform one length check up front to avoid subsequent bounds checks in this function
     assert!(block.len() >= 16);
+    let block: &mut [i32; 16] = (&mut block[..16]).try_into().unwrap();
+    let mut tmp = [0i32; 16];
 
+    // Vertical pass. The reference implementation in RFC 6386 section 14.4 stores the
+    // coefficients and intermediate results as 16-bit integers, but performs all arithmetic
+    // in a C `int` (32-bit). We use wrapping i32 operations so malformed inputs cannot panic.
     for i in 0usize..4 {
-        let a1 = fetch(block, i) + fetch(block, 8 + i);
-        let b1 = fetch(block, i) - fetch(block, 8 + i);
+        let a1 = block[i].wrapping_add(block[8 + i]);
+        let b1 = block[i].wrapping_sub(block[8 + i]);
 
-        let t1 = (fetch(block, 4 + i) * CONST2) >> 16;
-        let t2 = fetch(block, 12 + i) + ((fetch(block, 12 + i) * CONST1) >> 16);
-        let c1 = t1 - t2;
+        let t1 = block[4 + i].wrapping_mul(CONST2) >> 16;
+        let t2 = block[12 + i].wrapping_add(block[12 + i].wrapping_mul(CONST1) >> 16);
+        let c1 = t1.wrapping_sub(t2);
 
-        let t1 = fetch(block, 4 + i) + ((fetch(block, 4 + i) * CONST1) >> 16);
-        let t2 = (fetch(block, 12 + i) * CONST2) >> 16;
-        let d1 = t1 + t2;
+        let t1 = block[4 + i].wrapping_add(block[4 + i].wrapping_mul(CONST1) >> 16);
+        let t2 = block[12 + i].wrapping_mul(CONST2) >> 16;
+        let d1 = t1.wrapping_add(t2);
 
-        block[i] = (a1 + d1) as i32;
-        block[4 + i] = (b1 + c1) as i32;
-        block[4 * 3 + i] = (a1 - d1) as i32;
-        block[4 * 2 + i] = (b1 - c1) as i32;
+        tmp[i] = a1.wrapping_add(d1);
+        tmp[4 + i] = b1.wrapping_add(c1);
+        tmp[12 + i] = a1.wrapping_sub(d1);
+        tmp[8 + i] = b1.wrapping_sub(c1);
     }
 
+    idct4x4_horizontal(&tmp, block);
+}
+
+// Keeping the horizontal pass out of line keeps both loops in a form LLVM will autovectorize
+// instead of fully unrolling them into scalar code.
+#[inline(never)]
+fn idct4x4_horizontal(tmp: &[i32; 16], block: &mut [i32; 16]) {
     for i in 0usize..4 {
-        let a1 = fetch(block, 4 * i) + fetch(block, 4 * i + 2);
-        let b1 = fetch(block, 4 * i) - fetch(block, 4 * i + 2);
+        let a1 = tmp[4 * i].wrapping_add(tmp[4 * i + 2]);
+        let b1 = tmp[4 * i].wrapping_sub(tmp[4 * i + 2]);
 
-        let t1 = (fetch(block, 4 * i + 1) * CONST2) >> 16;
-        let t2 = fetch(block, 4 * i + 3) + ((fetch(block, 4 * i + 3) * CONST1) >> 16);
-        let c1 = t1 - t2;
+        let t1 = tmp[4 * i + 1].wrapping_mul(CONST2) >> 16;
+        let t2 = tmp[4 * i + 3].wrapping_add(tmp[4 * i + 3].wrapping_mul(CONST1) >> 16);
+        let c1 = t1.wrapping_sub(t2);
 
-        let t1 = fetch(block, 4 * i + 1) + ((fetch(block, 4 * i + 1) * CONST1) >> 16);
-        let t2 = (fetch(block, 4 * i + 3) * CONST2) >> 16;
-        let d1 = t1 + t2;
+        let t1 = tmp[4 * i + 1].wrapping_add(tmp[4 * i + 1].wrapping_mul(CONST1) >> 16);
+        let t2 = tmp[4 * i + 3].wrapping_mul(CONST2) >> 16;
+        let d1 = t1.wrapping_add(t2);
 
-        block[4 * i] = ((a1 + d1 + 4) >> 3) as i32;
-        block[4 * i + 3] = ((a1 - d1 + 4) >> 3) as i32;
-        block[4 * i + 1] = ((b1 + c1 + 4) >> 3) as i32;
-        block[4 * i + 2] = ((b1 - c1 + 4) >> 3) as i32;
+        block[4 * i] = a1.wrapping_add(d1).wrapping_add(4) >> 3;
+        block[4 * i + 3] = a1.wrapping_sub(d1).wrapping_add(4) >> 3;
+        block[4 * i + 1] = b1.wrapping_add(c1).wrapping_add(4) >> 3;
+        block[4 * i + 2] = b1.wrapping_sub(c1).wrapping_add(4) >> 3;
     }
 }
 
