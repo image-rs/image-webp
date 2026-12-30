@@ -80,6 +80,13 @@ pub fn apply_predictor_transform_0(image_data: &mut [u8], range: Range<usize>, _
         i += 4;
     }
 }
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub fn apply_predictor_transform_1(image_data: &mut [u8], range: Range<usize>, _width: usize) {
     assert!(range.end <= image_data.len());
     let mut i = range.start;
@@ -112,6 +119,13 @@ pub fn apply_predictor_transform_4(image_data: &mut [u8], range: Range<usize>, w
         i += 1;
     }
 }
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub fn apply_predictor_transform_5(image_data: &mut [u8], range: Range<usize>, width: usize) {
     let (old, current) = image_data[..range.end].split_at_mut(range.start);
 
@@ -142,6 +156,13 @@ pub fn apply_predictor_transform_6(image_data: &mut [u8], range: Range<usize>, w
         i += 1;
     }
 }
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub fn apply_predictor_transform_7(image_data: &mut [u8], range: Range<usize>, width: usize) {
     let (old, current) = image_data[..range.end].split_at_mut(range.start);
 
@@ -198,6 +219,13 @@ pub fn apply_predictor_transform_9(image_data: &mut [u8], range: Range<usize>, w
         i += 1;
     }
 }
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub fn apply_predictor_transform_10(image_data: &mut [u8], range: Range<usize>, width: usize) {
     let (old, current) = image_data[..range.end].split_at_mut(range.start);
     let mut prev: [u8; 4] = old[range.start - 4..][..4].try_into().unwrap();
@@ -221,6 +249,13 @@ pub fn apply_predictor_transform_10(image_data: &mut [u8], range: Range<usize>, 
         chunk.copy_from_slice(&prev);
     }
 }
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub fn apply_predictor_transform_11(image_data: &mut [u8], range: Range<usize>, width: usize) {
     let (old, current) = image_data[..range.end].split_at_mut(range.start);
     let top = &old[range.start - width * 4..];
@@ -279,6 +314,13 @@ pub fn apply_predictor_transform_11(image_data: &mut [u8], range: Range<usize>, 
         ];
     }
 }
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub fn apply_predictor_transform_12(image_data: &mut [u8], range: Range<usize>, width: usize) {
     let (old, current) = image_data[..range.end].split_at_mut(range.start);
     let mut prev: [u8; 4] = old[range.start - 4..][..4].try_into().unwrap();
@@ -316,6 +358,13 @@ pub fn apply_predictor_transform_12(image_data: &mut [u8], range: Range<usize>, 
         chunk.copy_from_slice(&prev);
     }
 }
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub fn apply_predictor_transform_13(image_data: &mut [u8], range: Range<usize>, width: usize) {
     let (old, current) = image_data[..range.end].split_at_mut(range.start);
     let mut prev: [u8; 4] = old[range.start - 4..][..4].try_into().unwrap();
@@ -350,6 +399,13 @@ pub fn apply_predictor_transform_13(image_data: &mut [u8], range: Range<usize>, 
     }
 }
 
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub(crate) fn apply_color_transform(
     image_data: &mut [u8],
     width: u16,
@@ -390,6 +446,13 @@ pub(crate) fn apply_color_transform(
     }
 }
 
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub(crate) fn apply_subtract_green_transform(image_data: &mut [u8]) {
     for pixel in image_data.chunks_exact_mut(4) {
         pixel[0] = pixel[0].wrapping_add(pixel[1]);
@@ -397,6 +460,13 @@ pub(crate) fn apply_subtract_green_transform(image_data: &mut [u8]) {
     }
 }
 
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub(crate) fn apply_color_indexing_transform(
     image_data: &mut [u8],
     width: u16,
@@ -458,6 +528,13 @@ pub(crate) fn apply_color_indexing_transform(
 }
 
 // Helper function with const generics for W_BITS and EXP_ENTRY_SIZE
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 fn apply_color_indexing_transform_small_table<const W_BITS: u8, const EXP_ENTRY_SIZE: usize>(
     image_data: &mut [u8],
     width: u16,

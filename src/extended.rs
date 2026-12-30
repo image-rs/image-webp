@@ -129,6 +129,13 @@ pub(crate) fn composite_frame(
 }
 
 /// Applies the alpha plane from an `ALPH` chunk to an RGBA image
+#[cfg_attr(
+    all(
+        feature = "multiversion",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ),
+    multiversion::multiversion(targets = "simd")
+)]
 pub(crate) fn apply_alpha_channel(
     rgba: &mut [u8],
     width: usize,
