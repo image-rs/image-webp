@@ -127,9 +127,6 @@ pub(crate) fn create_border_chroma(
 //
 // Only 16 elements from rblock are used to add residue, so it is restricted to 16 elements
 // to enable SIMD and other optimizations.
-//
-// Clippy suggests the clamp method, but it seems to optimize worse as of rustc 1.82.0 nightly.
-#[allow(clippy::manual_clamp)]
 pub(crate) fn add_residue(
     pblock: &mut [u8],
     rblock: &[i32; 16],
@@ -140,7 +137,11 @@ pub(crate) fn add_residue(
     let mut pos = y0 * stride + x0;
     for row in rblock.chunks(4) {
         for (p, &a) in pblock[pos..][..4].iter_mut().zip(row.iter()) {
-            *p = (a + i32::from(*p)).max(0).min(255) as u8;
+            // this is an optimized i16-packed version of:
+            // *p = (a + i32::from(*p)).max(0).min(255) as u8;
+            // the i16 version vectorizes better on SSE2
+            let a = a.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            *p = i16::from(*p).saturating_add(a).clamp(0, 255) as u8;
         }
         pos += stride;
     }
