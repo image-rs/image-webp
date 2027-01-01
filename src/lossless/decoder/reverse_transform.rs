@@ -392,8 +392,15 @@ pub(crate) fn apply_color_transform(
 
 pub(crate) fn apply_subtract_green_transform(image_data: &mut [u8]) {
     for pixel in image_data.chunks_exact_mut(4) {
-        pixel[0] = pixel[0].wrapping_add(pixel[1]);
-        pixel[2] = pixel[2].wrapping_add(pixel[1]);
+        // Operate on whole 32-bit RGBA pixels so LLVM sees contiguous vector loads/stores.
+        // Add green to red and blue simultaneously via SWAR, masking out carry bits.
+        let pixel_u32 = u32::from_le_bytes(pixel.try_into().unwrap());
+        let green = (pixel_u32 >> 8) & 0xff;
+        // Duplicate green into the red and blue byte positions.
+        let add = green * 0x0001_0001;
+        let red_blue = (pixel_u32 & 0x00ff_00ff).wrapping_add(add) & 0x00ff_00ff;
+        let result = (pixel_u32 & 0xff00_ff00) | red_blue;
+        pixel.copy_from_slice(&result.to_le_bytes());
     }
 }
 
@@ -606,6 +613,35 @@ fn clamp_add_subtract_half(a: i16, b: i16) -> u8 {
 /// Does color transform on 2 numbers
 fn color_transform_delta(t: i8, c: i8) -> u32 {
     (i32::from(t) * i32::from(c)) as u32 >> 5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_subtract_green_transform;
+
+    #[test]
+    fn subtract_green_matches_reference_exhaustively() {
+        // Each output channel depends only on its input byte and the green byte:
+        // red' = red + green, blue' = blue + green, green and alpha are unchanged.
+        // Covering every green/red and green/blue byte pair (and every alpha value)
+        // therefore checks all possible per-pixel outcomes without iterating 2^32 pixels.
+        let mut data = Vec::with_capacity(256 * 256 * 4);
+        for green in 0u16..256 {
+            for value in 0u16..256 {
+                let (green, value) = (green as u8, value as u8);
+                data.extend_from_slice(&[value, green, value, value]);
+            }
+        }
+
+        let mut expected = data.clone();
+        for pixel in expected.chunks_exact_mut(4) {
+            pixel[0] = pixel[0].wrapping_add(pixel[1]);
+            pixel[2] = pixel[2].wrapping_add(pixel[1]);
+        }
+
+        apply_subtract_green_transform(&mut data);
+        assert_eq!(data, expected);
+    }
 }
 
 #[cfg(all(test, feature = "_benchmarks"))]
