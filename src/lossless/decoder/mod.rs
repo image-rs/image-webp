@@ -538,6 +538,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                 let length_symbol = code - 256;
                 let length = Self::get_copy_distance(&mut self.bit_reader, length_symbol)?;
 
+                // distance symbol (15) + extra distance bits (18)
                 if self.bit_reader.nbits < 33 {
                     self.bit_reader.fill()?;
                 }
