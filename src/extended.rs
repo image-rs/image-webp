@@ -535,7 +535,10 @@ mod tests {
         // Fully transparent, full-size, alpha-blended frame.
         let frame = vec![0u8; (w * h * 4) as usize];
 
-        // Previous frame: 2x2 square at the right edge, disposed to background.
+        // The canvas starts with the opaque color that should survive outside
+        // the previous frame's rectangle. The previous frame covered a 2x2
+        // area at the right edge; disposal should clear only that area before
+        // compositing the current frame.
         composite_frame(
             &mut canvas,
             w,
