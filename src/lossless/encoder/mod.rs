@@ -151,17 +151,11 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     params: EncoderParams,
     implicit_dimensions: bool,
 ) -> Result<(), EncodingError> {
-    let w = &mut BitWriter {
-        writer,
-        buffer: 0,
-        nbits: 0,
-    };
-
-    let (is_color, is_alpha, bytes_per_pixel) = match color {
-        ColorType::L8 => (false, false, 1),
-        ColorType::La8 => (false, true, 2),
-        ColorType::Rgb8 => (true, false, 3),
-        ColorType::Rgba8 => (true, true, 4),
+    let bytes_per_pixel = match color {
+        ColorType::L8 => 1,
+        ColorType::La8 => 2,
+        ColorType::Rgb8 => 3,
+        ColorType::Rgba8 => 4,
     };
 
     assert_eq!(
@@ -173,19 +167,294 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         return Err(EncodingError::InvalidDimensions);
     }
 
+    // expand to RGBA
+    let pixels: Vec<u8> = match color {
+        ColorType::L8 => data.iter().flat_map(|&p| [p, p, p, 255]).collect(),
+        ColorType::La8 => data
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        ColorType::Rgb8 => data
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        ColorType::Rgba8 => data.to_vec(),
+    };
+
+    // Indexing colors drops the predictor transform, which suits smooth
+    // images such as grayscale photos better, so index only when the indices
+    // look cheaper to code than the predicted pixels.
+    let width = width as usize;
+    let palette = palette(&pixels).filter(|(palette, indices)| {
+        indexed_cost(indices, width, palette.len())
+            <= predicted_cost(&pixels, width, params.use_predictor_transform)
+    });
+    let (pixels, palette) = match palette {
+        Some((palette, indices)) => (
+            pack_indices(&indices, width, palette.len(), pixels),
+            Some(palette),
+        ),
+        None => (pixels, None),
+    };
+
+    encode_pixels(
+        writer,
+        pixels,
+        width as u32,
+        height,
+        color,
+        &params,
+        implicit_dimensions,
+        palette.as_deref(),
+    )
+}
+
+/// Rows estimates look at: one in this many
+const SAMPLED_ROWS: usize = 8;
+
+/// The bits an ideal entropy coder needs for the symbols counted in
+/// `histogram`
+fn entropy_bits(histogram: &[u32]) -> f64 {
+    let total: f64 = histogram.iter().map(|&count| f64::from(count)).sum();
+    histogram
+        .iter()
+        .filter(|&&count| count > 0)
+        .map(|&count| f64::from(count) * (total / f64::from(count)).log2())
+        .sum()
+}
+
+/// How many bits an index takes when packed for a palette of `colors`
+fn index_bits(colors: usize) -> usize {
+    match colors {
+        0..=2 => 1,
+        3..=4 => 2,
+        5..=16 => 4,
+        _ => 8,
+    }
+}
+
+/// Indices packed into bytes `bits` at a time, the first in the lowest bits
+fn packed_bytes(row: &[u8], bits: usize) -> impl Iterator<Item = u8> + '_ {
+    row.chunks(8 / bits).map(move |chunk| {
+        chunk
+            .iter()
+            .enumerate()
+            .fold(0, |byte, (i, &index)| byte | index << (i * bits))
+    })
+}
+
+/// An estimate of the bits needed for the packed `indices` of an image
+/// `width` pixels wide with a palette of `colors`, from a sample of rows
+fn indexed_cost(indices: &[u8], width: usize, colors: usize) -> f64 {
+    let bits = index_bits(colors);
+    let mut histogram = [0u32; 256];
+    for row in indices.chunks_exact(width).step_by(SAMPLED_ROWS) {
+        let mut previous = None;
+        for byte in packed_bytes(row, bits) {
+            // a repeated pixel continues a run, which costs next to nothing
+            if previous != Some(byte) {
+                histogram[byte as usize] += 1;
+            }
+            previous = Some(byte);
+        }
+    }
+    entropy_bits(&histogram)
+}
+
+/// An estimate of the bits needed for RGBA `pixels`, `width` pixels wide,
+/// after the subtract green and, if `predict`, the predictor transform, from
+/// a sample of rows
+fn predicted_cost(pixels: &[u8], width: usize, predict: bool) -> f64 {
+    let subtract_green = |p: &[u8]| [p[0].wrapping_sub(p[1]), p[1], p[2].wrapping_sub(p[1]), p[3]];
+    let row_bytes = width * 4;
+
+    let mut histograms = [[0u32; 256]; 4];
+    for y in (0..pixels.len() / row_bytes).step_by(SAMPLED_ROWS) {
+        let row = &pixels[y * row_bytes..][..row_bytes];
+        let mut previous = None;
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            // the pixel above, or to the left in the first row, as the
+            // predictor transform uses them
+            let reference = match (y, x) {
+                _ if !predict => [0; 4],
+                (0, 0) => [0, 0, 0, 255],
+                (0, _) => subtract_green(&row[x * 4 - 4..x * 4]),
+                _ => subtract_green(&pixels[(y - 1) * row_bytes + x * 4..][..4]),
+            };
+            let pixel = subtract_green(pixel);
+            let residual: [u8; 4] = std::array::from_fn(|c| pixel[c].wrapping_sub(reference[c]));
+            // a repeated residual continues a run, which costs next to nothing
+            if previous != Some(residual) {
+                for c in 0..4 {
+                    histograms[c][residual[c] as usize] += 1;
+                }
+            }
+            previous = Some(residual);
+        }
+    }
+    histograms
+        .iter()
+        .map(|histogram| entropy_bits(histogram))
+        .sum()
+}
+
+/// The distinct colors of RGBA `pixels` in the order they first appear, if
+/// there are at most 256, and the index of each pixel's color
+fn palette(pixels: &[u8]) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
+    // an open addressing hash table at most a quarter full, holding the
+    // index of a color plus one, 0 meaning empty
+    const SLOTS: usize = 1024;
+    let mut keys = [0u32; SLOTS];
+    let mut slots = [0u16; SLOTS];
+
+    let mut colors = Vec::new();
+    let mut indices = Vec::with_capacity(pixels.len() / 4);
+    let mut last = None;
+    for pixel in pixels.chunks_exact(4) {
+        let color = u32::from_le_bytes(pixel.try_into().unwrap());
+        let index = match last {
+            Some((last_color, index)) if last_color == color => index,
+            _ => {
+                let mut slot = (color.wrapping_mul(0x9E37_79B1) >> 22) as usize;
+                while slots[slot] != 0 && keys[slot] != color {
+                    slot = (slot + 1) % SLOTS;
+                }
+                if slots[slot] == 0 {
+                    if colors.len() == 256 {
+                        return None;
+                    }
+                    colors.push(color.to_le_bytes());
+                    (keys[slot], slots[slot]) = (color, colors.len() as u16);
+                }
+                (slots[slot] - 1) as u8
+            }
+        };
+        last = Some((color, index));
+        indices.push(index);
+    }
+    Some((colors, indices))
+}
+
+/// `indices` of an image `width` pixels wide as RGBA pixels holding them in
+/// the green channel, packed into a byte as tightly as a palette of `colors`
+/// allows
+///
+/// The packed pixels are written over `buffer`, which must hold at least
+/// one RGBA pixel per index.
+fn pack_indices(indices: &[u8], width: usize, colors: usize, mut buffer: Vec<u8>) -> Vec<u8> {
+    let bits = index_bits(colors);
+    let bytes = indices
+        .chunks_exact(width)
+        .flat_map(|row| packed_bytes(row, bits));
+    let mut len = 0;
+    for (pixel, byte) in buffer.chunks_exact_mut(4).zip(bytes) {
+        pixel.copy_from_slice(&[0, byte, 0, 0]);
+        len += 4;
+    }
+    buffer.truncate(len);
+    buffer
+}
+
+/// Write `palette` as the color table of a color indexing transform: an
+/// image one pixel high, each color stored as its difference to the one
+/// before
+fn write_color_table<W: Write>(w: &mut BitWriter<W>, palette: &[[u8; 4]]) -> io::Result<()> {
+    let mut previous = [0; 4];
+    let deltas: Vec<[u8; 4]> = palette
+        .iter()
+        .map(|color| {
+            let delta = std::array::from_fn(|i| color[i].wrapping_sub(previous[i]));
+            previous = *color;
+            delta
+        })
+        .collect();
+
+    let mut frequencies_green = [0u32; 280];
+    let mut frequencies = [[0u32; 256]; 3];
+    for delta in &deltas {
+        frequencies_green[delta[1] as usize] += 1;
+        frequencies[0][delta[0] as usize] += 1;
+        frequencies[1][delta[2] as usize] += 1;
+        frequencies[2][delta[3] as usize] += 1;
+    }
+
+    let mut lengths_green = [0u8; 280];
+    let mut codes_green = [0u16; 280];
+    let mut lengths = [[0u8; 256]; 3];
+    let mut codes = [[0u16; 256]; 3];
+
+    w.write_bits(0x0, 1)?; // no color cache
+    write_huffman_tree(w, &frequencies_green, &mut lengths_green, &mut codes_green)?;
+    for i in 0..3 {
+        write_huffman_tree(w, &frequencies[i], &mut lengths[i], &mut codes[i])?;
+    }
+    write_single_entry_huffman_tree(w, 0)?; // distance
+
+    for delta in &deltas {
+        let green = delta[1] as usize;
+        w.write_bits(u64::from(codes_green[green]), lengths_green[green])?;
+        for (i, &channel) in [delta[0], delta[2], delta[3]].iter().enumerate() {
+            let channel = channel as usize;
+            w.write_bits(u64::from(codes[i][channel]), lengths[i][channel])?;
+        }
+    }
+    Ok(())
+}
+
+/// Encode RGBA `pixels`, or with a `palette` the indices packed into them
+/// by [`pack_indices`]
+#[allow(clippy::too_many_arguments)]
+fn encode_pixels<W: Write>(
+    writer: W,
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    color: ColorType,
+    params: &EncoderParams,
+    implicit_dimensions: bool,
+    palette: Option<&[[u8; 4]]>,
+) -> Result<(), EncodingError> {
+    let w = &mut BitWriter {
+        writer,
+        buffer: 0,
+        nbits: 0,
+    };
+
     if !implicit_dimensions {
         w.write_bits(0x2f, 8)?; // signature
         w.write_bits(u64::from(width) - 1, 14)?;
         w.write_bits(u64::from(height) - 1, 14)?;
 
-        w.write_bits(u64::from(is_alpha), 1)?; // alpha used
+        w.write_bits(u64::from(color.has_alpha()), 1)?; // alpha used
         w.write_bits(0x0, 3)?; // version
     }
+
+    // with a palette only the indices in the green channel are coded
+    let coded = match palette {
+        Some(palette) => {
+            // color indexing transform
+            w.write_bits(0b111, 3)?;
+            w.write_bits(palette.len() as u64 - 1, 8)?;
+            write_color_table(w, palette)?;
+            ColorType::L8
+        }
+        None => color,
+    };
+    let (is_color, is_alpha) = match coded {
+        ColorType::L8 => (false, false),
+        ColorType::La8 => (false, true),
+        ColorType::Rgb8 => (true, false),
+        ColorType::Rgba8 => (true, true),
+    };
+    let predict = palette.is_none() && params.use_predictor_transform;
+
     // subtract green transform
-    w.write_bits(0b101, 3)?;
+    if palette.is_none() {
+        w.write_bits(0b101, 3)?;
+    }
 
     // predictor transform
-    if params.use_predictor_transform {
+    if predict {
         w.write_bits(0b111001, 6)?;
         w.write_bits(0x0, 1)?; // no color cache
         write_single_entry_huffman_tree(w, 2)?;
@@ -203,28 +472,16 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     // meta-huffman codes
     w.write_bits(0x0, 1)?;
 
-    // expand to RGBA
-    let mut pixels = match color {
-        ColorType::L8 => data.iter().flat_map(|&p| [p, p, p, 255]).collect(),
-        ColorType::La8 => data
-            .chunks_exact(2)
-            .flat_map(|p| [p[0], p[0], p[0], p[1]])
-            .collect(),
-        ColorType::Rgb8 => data
-            .chunks_exact(3)
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect(),
-        ColorType::Rgba8 => data.to_vec(),
-    };
-
     // compute subtract green transform
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel[0] = pixel[0].wrapping_sub(pixel[1]);
-        pixel[2] = pixel[2].wrapping_sub(pixel[1]);
+    if palette.is_none() {
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[0] = pixel[0].wrapping_sub(pixel[1]);
+            pixel[2] = pixel[2].wrapping_sub(pixel[1]);
+        }
     }
 
     // compute predictor transform
-    if params.use_predictor_transform {
+    if predict {
         let row_bytes = width as usize * 4;
         for y in (1..height as usize).rev() {
             let (prev, current) =
@@ -245,7 +502,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     let mut frequencies2 = [0u32; 256];
     let mut frequencies3 = [0u32; 256];
     let mut it = pixels.chunks_exact(4).peekable();
-    match color {
+    match coded {
         ColorType::L8 => {
             frequencies0[0] = 1;
             frequencies2[0] = 1;
@@ -303,7 +560,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     }
     if is_alpha {
         write_huffman_tree(w, &frequencies3, &mut lengths3, &mut codes3)?;
-    } else if params.use_predictor_transform {
+    } else if predict {
         write_single_entry_huffman_tree(w, 0)?;
     } else {
         write_single_entry_huffman_tree(w, 255)?;
@@ -312,7 +569,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
 
     // Write image data
     let mut it = pixels.chunks_exact(4).peekable();
-    match color {
+    match coded {
         ColorType::L8 => {
             while let Some(pixel) = it.next() {
                 w.write_bits(
