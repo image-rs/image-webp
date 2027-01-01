@@ -1,5 +1,25 @@
 # Release Notes
 
+### Version 0.2.6
+
+Bug fixes (decoding):
+ - Fixed lossless decoding when a backward reference requires more bits than
+   were buffered (#224)
+ - Fixed disposal to background clearing pixels outside the previous frame's
+   rectangle (#242)
+
+Bug fixes (encoding):
+ - Fixed carry propagation in lossy encoding (#223)
+ - Fixed lossy encoding of L8 and La8 images to use studio-range BT.601 YUV with
+   neutral chroma (#233)
+
+Optimizations:
+ - Faster lossy decoding by storing VP8 token probabilities as `u8` and
+   unrolling the DCT token tree (#226)
+ - Faster YUV-to-RGB conversion using 16-bit arithmetic (#241)
+ - Faster decoding of lossy images with alpha (#227)
+ - Faster loop filtering by processing 16 pixels of an edge at a time (#202)
+
 ### Version 0.2.5
 
 Changes:
