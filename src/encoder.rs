@@ -47,6 +47,11 @@ quick_error! {
         InvalidDimensions {
             display("Invalid dimensions")
         }
+
+        /// An encoded VP8 partition exceeds its format size limit.
+        PartitionSizeOverflow {
+            display("Encoded partition size exceeds VP8 limit")
+        }
     }
 }
 
